@@ -1,0 +1,181 @@
+//! Zero-GC bounded IPC data structures: static ring-buffer mailbox/message queue,
+//! counting semaphore slots, and 32-bit event flag groups.
+@file:NoGC
+
+/// Fixed-size value message carried through RTOS bounded mailboxes and queues.
+pub struct Message {
+	pub tag: U32
+	pub sender: I32
+	pub payload: U64
+}
+
+def Message {
+	pub fun New(tag: U32, payload: U64) -> Message {
+		Message{ tag: tag; sender: INVALID_ID; payload: payload }
+	}
+
+	pub fun Empty() -> Message {
+		Message{ tag: 0u32; sender: INVALID_ID; payload: 0u64 }
+	}
+}
+
+/// Standalone zero-GC fixed-capacity ring-buffer mailbox / FIFO message queue.
+/// Safe to use directly in ISR/bare-metal code or embedded inside `Kernel`.
+pub struct RingQueue {
+	buf: Array[Message, 16]
+	cap: I64
+	head: I64
+	count: I64
+	droppedCount: U64
+	highWaterMark: I64
+}
+
+def RingQueue {
+	/// Creates a `RingQueue` with capacity `cap` (`1 <= cap <= QUEUE_CAPACITY`).
+	pub fun New(cap: I64) -> RingQueue ! RtosError {
+		if cap <= 0 || cap > QUEUE_CAPACITY {
+			return .Err(NewRtosError(.InvalidInput, "rtos: queue capacity must be in 1..QUEUE_CAPACITY"))
+		}
+		.Ok(RingQueue{
+			buf: Array.Zero()
+			cap: cap
+			head: 0
+			count: 0
+			droppedCount: 0u64
+			highWaterMark: 0
+		})
+	}
+
+	/// Creates a `RingQueue` with full default capacity (`QUEUE_CAPACITY`).
+	pub fun Default() -> RingQueue {
+		RingQueue{
+			buf: Array.Zero()
+			cap: QUEUE_CAPACITY
+			head: 0
+			count: 0
+			droppedCount: 0u64
+			highWaterMark: 0
+		}
+	}
+
+	/// Returns current number of queued messages.
+	pub fun Len(self) -> I64 {
+		self.count
+	}
+
+	/// Returns configured queue capacity.
+	pub fun Cap(self) -> I64 {
+		self.cap
+	}
+
+	/// Returns true when the queue contains no messages.
+	pub fun IsEmpty(self) -> Bool {
+		self.count == 0
+	}
+
+	/// Returns true when the queue has reached its capacity.
+	pub fun IsFull(self) -> Bool {
+		self.count >= self.cap
+	}
+
+	/// Returns number of rejected/overflowed send attempts.
+	pub fun DroppedCount(self) -> U64 {
+		self.droppedCount
+	}
+
+	/// Returns peak occupancy observed in this queue.
+	pub fun HighWaterMark(self) -> I64 {
+		self.highWaterMark
+	}
+
+	/// Attempts a non-blocking push; returns `WouldBlock` and increments `droppedCount` when full.
+	pub fun TrySend(var self, msg: Message) -> Unit ! RtosError {
+		if self.count >= self.cap {
+			self.droppedCount += 1u64
+			return .Err(NewRtosError(.WouldBlock, "rtos: ring queue full"))
+		}
+		let tail = (self.head + self.count) % self.cap
+		self.buf[tail] = msg
+		self.count += 1
+		if self.count > self.highWaterMark {
+			self.highWaterMark = self.count
+		}
+		.Ok(.())
+	}
+
+	/// Attempts a non-blocking pop; returns `WouldBlock` when empty.
+	pub fun TryRecv(var self) -> Message ! RtosError {
+		if self.count == 0 {
+			return .Err(NewRtosError(.WouldBlock, "rtos: ring queue empty"))
+		}
+		let msg = self.buf[self.head]
+		self.head = (self.head + 1) % self.cap
+		self.count -= 1
+		.Ok(msg)
+	}
+
+	/// Peeks at the oldest queued message without removing it.
+	pub fun Peek(self) -> Option[Message] {
+		if self.count == 0 {
+			return .None
+		}
+		.Some(self.buf[self.head])
+	}
+
+	/// Empties all queued messages while preserving telemetry counters.
+	pub fun Clear(var self) {
+		self.head = 0
+		self.count = 0
+	}
+}
+
+/// Internal kernel slot backing a blocking/non-blocking bounded message queue.
+pub struct QueueSlot {
+	pub active: Bool
+	pub ring: RingQueue
+	pub sendWaitHead: I32
+	pub recvWaitHead: I32
+}
+
+def QueueSlot {
+	pub fun Empty() -> QueueSlot {
+		QueueSlot{
+			active: false
+			ring: RingQueue.Default()
+			sendWaitHead: INVALID_ID
+			recvWaitHead: INVALID_ID
+		}
+	}
+}
+
+/// Internal kernel slot backing a bounded counting semaphore.
+pub struct SemSlot {
+	pub active: Bool
+	pub count: I32
+	pub maxCount: I32
+	pub waitHead: I32
+}
+
+def SemSlot {
+	pub fun Empty() -> SemSlot {
+		SemSlot{
+			active: false
+			count: 0i32
+			maxCount: 0i32
+			waitHead: INVALID_ID
+		}
+	}
+}
+
+/// Internal kernel slot backing a 32-bit event flag group.
+pub struct EventGroupSlot {
+	pub active: Bool
+	pub bits: U32
+	pub waitHead: I32
+}
+
+def EventGroupSlot {
+	pub fun Empty() -> EventGroupSlot {
+		EventGroupSlot{ active: false; bits: 0u32; waitHead: INVALID_ID }
+	}
+}

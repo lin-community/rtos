@@ -1,0 +1,180 @@
+//! Deterministic zero-GC multi-channel software watchdog with wraparound-safe deadline checks
+//! and tickless next-wakeup integration.
+@file:NoGC
+
+/// Static slot describing one watched channel inside `Watchdog`.
+pub struct WatchdogSlot {
+	pub active: Bool
+	pub expired: Bool
+	pub taskId: I32
+	pub timeoutTicks: U64
+	pub lastFeedTick: U64
+	pub deadlineTick: U64
+	pub feedCount: U64
+	pub expiryCount: U64
+}
+
+def WatchdogSlot {
+	fun Empty() -> WatchdogSlot {
+		WatchdogSlot{
+			active: false
+			expired: false
+			taskId: INVALID_ID
+			timeoutTicks: 0u64
+			lastFeedTick: 0u64
+			deadlineTick: 0u64
+			feedCount: 0u64
+			expiryCount: 0u64
+		}
+	}
+}
+
+/// Fixed-capacity software watchdog monitoring up to `MAX_WATCHDOGS` channels.
+pub struct Watchdog {
+	slots: Array[WatchdogSlot, 16]
+	activeCount: I32
+	expiredMask: U32
+	totalExpirations: U64
+	lastExpiredId: I32
+}
+
+def Watchdog {
+	/// Creates an empty software watchdog monitor.
+	pub fun New() -> Watchdog {
+		Watchdog{
+			slots: Array.Zero()
+			activeCount: 0i32
+			expiredMask: 0u32
+			totalExpirations: 0u64
+			lastExpiredId: INVALID_ID
+		}
+	}
+
+	/// Registers a new watchdog channel for `taskId` with `timeoutTicks` starting at `nowTicks`.
+	pub fun Register(var self, taskId: I32, timeoutTicks: U64, nowTicks: U64) -> I32 ! RtosError {
+		if timeoutTicks == 0u64 || timeoutTicks >= TICK_HALF_RANGE {
+			return .Err(NewRtosError(.InvalidInput, "rtos: watchdog timeout out of range"))
+		}
+		var i: I64 = 0
+		for i < MAX_WATCHDOGS {
+			if !self.slots[i].active {
+				var slot = WatchdogSlot.Empty()
+				slot.active = true
+				slot.taskId = taskId
+				slot.timeoutTicks = timeoutTicks
+				slot.lastFeedTick = nowTicks
+				slot.deadlineTick = nowTicks + timeoutTicks
+				self.slots[i] = slot
+				self.activeCount += 1i32
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(NewRtosError(.CapacityFull, "rtos: watchdog pool exhausted"))
+	}
+
+	/// Unregisters an existing watchdog channel and clears its expired status bit.
+	pub fun Unregister(var self, wdtId: I32) -> Unit ! RtosError {
+		if wdtId < 0i32 || wdtId as I64 >= MAX_WATCHDOGS {
+			return .Err(NewRtosError(.OutOfRange, "rtos: watchdog id out of range"))
+		}
+		let idx = wdtId as I64
+		if !self.slots[idx].active {
+			return .Err(NewRtosError(.NotFound, "rtos: watchdog channel not active"))
+		}
+		self.slots[idx] = WatchdogSlot.Empty()
+		self.activeCount -= 1i32
+		self.expiredMask = self.expiredMask & ~(1u32 << (wdtId as U32))
+		.Ok(.())
+	}
+
+	/// Feeds (pets) watchdog channel `wdtId` at `nowTicks`, resetting its deadline.
+	pub fun Feed(var self, wdtId: I32, nowTicks: U64) -> Unit ! RtosError {
+		if wdtId < 0i32 || wdtId as I64 >= MAX_WATCHDOGS {
+			return .Err(NewRtosError(.OutOfRange, "rtos: watchdog id out of range"))
+		}
+		let idx = wdtId as I64
+		if !self.slots[idx].active {
+			return .Err(NewRtosError(.NotFound, "rtos: watchdog channel not active"))
+		}
+		self.slots[idx].lastFeedTick = nowTicks
+		self.slots[idx].deadlineTick = nowTicks + self.slots[idx].timeoutTicks
+		self.slots[idx].expired = false
+		self.slots[idx].feedCount += 1u64
+		self.expiredMask = self.expiredMask & ~(1u32 << (wdtId as U32))
+		.Ok(.())
+	}
+
+	/// Evaluates all active watchdog channels against `nowTicks`.
+	/// Returns the number of newly expired channels detected during this check.
+	pub fun Check(var self, nowTicks: U64) -> I32 {
+		if self.activeCount == 0i32 {
+			return 0i32
+		}
+		var newlyExpired: I32 = 0i32
+		var i: I64 = 0
+		for i < MAX_WATCHDOGS {
+			if self.slots[i].active && !self.slots[i].expired {
+				if TickReached(nowTicks, self.slots[i].deadlineTick) {
+					self.slots[i].expired = true
+					self.slots[i].expiryCount += 1u64
+					self.expiredMask = self.expiredMask | (1u32 << (i as U32))
+					self.totalExpirations += 1u64
+					self.lastExpiredId = i as I32
+					newlyExpired += 1i32
+				}
+			}
+			i += 1
+		}
+		newlyExpired
+	}
+
+	/// Returns the minimum ticks until the earliest non-expired watchdog deadline, or `.None`.
+	pub fun NextDeadlineDelta(self, nowTicks: U64) -> Option[U64] {
+		if self.activeCount == 0i32 {
+			return .None
+		}
+		var found = false
+		var minDelta: U64 = 0u64
+		var i: I64 = 0
+		for i < MAX_WATCHDOGS {
+			if self.slots[i].active && !self.slots[i].expired {
+				let rem = TickRemaining(nowTicks, self.slots[i].deadlineTick)
+				if !found || rem < minDelta {
+					minDelta = rem
+					found = true
+				}
+			}
+			i += 1
+		}
+		if found { .Some(minDelta) } else { .None }
+	}
+
+	/// Returns the bitmask of currently expired watchdog channels (bit `i` = channel `i`).
+	pub fun ExpiredMask(self) -> U32 {
+		self.expiredMask
+	}
+
+	/// Returns whether watchdog channel `wdtId` is currently expired.
+	pub fun IsExpired(self, wdtId: I32) -> Bool {
+		if wdtId < 0i32 || wdtId as I64 >= MAX_WATCHDOGS {
+			return false
+		}
+		self.slots[wdtId as I64].expired
+	}
+
+	/// Returns total watchdog expirations recorded across all channels.
+	pub fun TotalExpirations(self) -> U64 {
+		self.totalExpirations
+	}
+
+	/// Returns the most recently expired watchdog channel ID, or `INVALID_ID`.
+	pub fun LastExpiredId(self) -> I32 {
+		self.lastExpiredId
+	}
+
+	/// Returns the number of currently registered watchdog channels.
+	pub fun ActiveCount(self) -> I32 {
+		self.activeCount
+	}
+}

@@ -1,0 +1,248 @@
+//! Tickless delta timer wheel with one-shot and periodic timers, wraparound-safe 64-bit
+//! deadline arithmetic, and exact next-wakeup delta computation for low-power WFI sleep.
+@file:NoGC
+
+/// Operating mode of a software timer.
+pub enum TimerMode {
+	OneShot
+	Periodic
+}
+
+def TimerMode: Eq {
+	pub fun Eq(self, other: TimerMode) -> Bool {
+		match self {
+			.OneShot => match other {
+				.OneShot => true
+				.Periodic => false
+			}
+			.Periodic => match other {
+				.OneShot => false
+				.Periodic => true
+			}
+		}
+	}
+}
+
+/// Event emitted into a caller-provided slice when a timer expires during `Advance`.
+pub struct TimerEvent {
+	pub timerId: I32
+	pub userTag: U64
+	pub deadline: U64
+	pub firedCount: U64
+}
+
+/// Static slot describing one timer inside `TimerWheel`.
+pub struct TimerSlot {
+	pub allocated: Bool
+	pub armed: Bool
+	pub mode: TimerMode
+	pub deadline: U64
+	pub periodTicks: U64
+	pub userTag: U64
+	pub firedCount: U64
+}
+
+def TimerSlot {
+	fun Empty() -> TimerSlot {
+		TimerSlot{
+			allocated: false
+			armed: false
+			mode: .OneShot
+			deadline: 0u64
+			periodTicks: 0u64
+			userTag: 0u64
+			firedCount: 0u64
+		}
+	}
+}
+
+/// Fixed-capacity zero-GC tickless timer wheel supporting `MAX_TIMERS` concurrent timers.
+pub struct TimerWheel {
+	slots: Array[TimerSlot, 32]
+	activeCount: I32
+	totalFired: U64
+}
+
+def TimerWheel {
+	/// Creates an empty `TimerWheel`.
+	pub fun New() -> TimerWheel {
+		TimerWheel{ slots: Array.Zero(); activeCount: 0i32; totalFired: 0u64 }
+	}
+
+	/// Allocates a new timer slot with an arbitrary caller `userTag`.
+	pub fun Create(var self, userTag: U64) -> I32 ! RtosError {
+		var i: I64 = 0
+		for i < MAX_TIMERS {
+			if !self.slots[i].allocated {
+				var slot = TimerSlot.Empty()
+				slot.allocated = true
+				slot.userTag = userTag
+				self.slots[i] = slot
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(NewRtosError(.CapacityFull, "rtos: timer pool exhausted"))
+	}
+
+	/// Arms a one-shot timer to fire after `delayTicks` from `nowTicks`.
+	pub fun StartOneShot(var self, timerId: I32, nowTicks: U64, delayTicks: U64) -> Unit ! RtosError {
+		if timerId < 0i32 || timerId as I64 >= MAX_TIMERS {
+			return .Err(NewRtosError(.OutOfRange, "rtos: timer id out of range"))
+		}
+		if delayTicks >= TICK_HALF_RANGE {
+			return .Err(NewRtosError(.InvalidInput, "rtos: timer delay exceeds half-range"))
+		}
+		let idx = timerId as I64
+		if !self.slots[idx].allocated {
+			return .Err(NewRtosError(.NotFound, "rtos: timer not allocated"))
+		}
+		if !self.slots[idx].armed {
+			self.activeCount += 1i32
+		}
+		self.slots[idx].armed = true
+		self.slots[idx].mode = .OneShot
+		self.slots[idx].periodTicks = 0u64
+		self.slots[idx].deadline = nowTicks + delayTicks
+		.Ok(.())
+	}
+
+	/// Arms a periodic timer firing every `periodTicks` starting at `nowTicks + periodTicks`.
+	pub fun StartPeriodic(var self, timerId: I32, nowTicks: U64, periodTicks: U64) -> Unit ! RtosError {
+		if timerId < 0i32 || timerId as I64 >= MAX_TIMERS {
+			return .Err(NewRtosError(.OutOfRange, "rtos: timer id out of range"))
+		}
+		if periodTicks == 0u64 || periodTicks >= TICK_HALF_RANGE {
+			return .Err(NewRtosError(.InvalidInput, "rtos: periodic timer period out of range"))
+		}
+		let idx = timerId as I64
+		if !self.slots[idx].allocated {
+			return .Err(NewRtosError(.NotFound, "rtos: timer not allocated"))
+		}
+		if !self.slots[idx].armed {
+			self.activeCount += 1i32
+		}
+		self.slots[idx].armed = true
+		self.slots[idx].mode = .Periodic
+		self.slots[idx].periodTicks = periodTicks
+		self.slots[idx].deadline = nowTicks + periodTicks
+		.Ok(.())
+	}
+
+	/// Disarms an active timer without freeing its slot.
+	pub fun Stop(var self, timerId: I32) -> Unit ! RtosError {
+		if timerId < 0i32 || timerId as I64 >= MAX_TIMERS {
+			return .Err(NewRtosError(.OutOfRange, "rtos: timer id out of range"))
+		}
+		let idx = timerId as I64
+		if !self.slots[idx].allocated {
+			return .Err(NewRtosError(.NotFound, "rtos: timer not allocated"))
+		}
+		if self.slots[idx].armed {
+			self.slots[idx].armed = false
+			self.activeCount -= 1i32
+		}
+		.Ok(.())
+	}
+
+	/// Disarms and releases a timer slot back to the static pool.
+	pub fun Delete(var self, timerId: I32) -> Unit ! RtosError {
+		if timerId < 0i32 || timerId as I64 >= MAX_TIMERS {
+			return .Err(NewRtosError(.OutOfRange, "rtos: timer id out of range"))
+		}
+		let idx = timerId as I64
+		if !self.slots[idx].allocated {
+			return .Err(NewRtosError(.NotFound, "rtos: timer not allocated"))
+		}
+		if self.slots[idx].armed {
+			self.activeCount -= 1i32
+		}
+		self.slots[idx] = TimerSlot.Empty()
+		.Ok(.())
+	}
+
+	/// Returns the number of currently armed timers.
+	pub fun ArmedCount(self) -> I32 {
+		self.activeCount
+	}
+
+	/// Returns the cumulative number of timer expirations processed.
+	pub fun TotalFired(self) -> U64 {
+		self.totalFired
+	}
+
+	/// Returns the fired count for a specific timer slot (`0` if invalid/unused).
+	pub fun TimerFiredCount(self, timerId: I32) -> U64 {
+		if timerId < 0i32 || timerId as I64 >= MAX_TIMERS {
+			return 0u64
+		}
+		self.slots[timerId as I64].firedCount
+	}
+
+	/// Computes the minimum ticks until the next armed timer expires relative to `nowTicks`.
+	/// Returns `.None` if no timer is armed, or `.Some(0)` if a timer is already due.
+	pub fun NextExpiryDelta(self, nowTicks: U64) -> Option[U64] {
+		if self.activeCount == 0i32 {
+			return .None
+		}
+		var found = false
+		var minDelta: U64 = 0u64
+		var i: I64 = 0
+		for i < MAX_TIMERS {
+			if self.slots[i].allocated && self.slots[i].armed {
+				let rem = TickRemaining(nowTicks, self.slots[i].deadline)
+				if !found || rem < minDelta {
+					minDelta = rem
+					found = true
+				}
+			}
+			i += 1
+		}
+		if found { .Some(minDelta) } else { .None }
+	}
+
+	/// Advances the timer wheel to `nowTicks`, recording expired timer events into `firedOut`.
+	/// Returns the number of events written to `firedOut` (bounded by `firedOut.Len()`).
+	/// Periodic timers advance drift-free without unbounded loops on large tickless jumps.
+	pub fun Advance(var self, nowTicks: U64, firedOut: Slice[TimerEvent]) -> I64 {
+		if self.activeCount == 0i32 {
+			return 0
+		}
+		var written: I64 = 0
+		let outCap = firedOut.Len()
+		var i: I64 = 0
+		for i < MAX_TIMERS {
+			if self.slots[i].allocated && self.slots[i].armed {
+				let dl = self.slots[i].deadline
+				if TickReached(nowTicks, dl) {
+					self.slots[i].firedCount += 1u64
+					self.totalFired += 1u64
+					if written < outCap {
+						firedOut[written] = TimerEvent{
+							timerId: i as I32
+							userTag: self.slots[i].userTag
+							deadline: dl
+							firedCount: self.slots[i].firedCount
+						}
+						written += 1
+					}
+					match self.slots[i].mode {
+						.OneShot => {
+							self.slots[i].armed = false
+							self.activeCount -= 1i32
+						}
+						.Periodic => {
+							let period = self.slots[i].periodTicks
+							let overdue = nowTicks - dl
+							let skips = overdue / period
+							let nextDl = dl + (skips + 1u64) * period
+							self.slots[i].deadline = nextDl
+						}
+					}
+				}
+			}
+			i += 1
+		}
+		written
+	}
+}

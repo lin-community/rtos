@@ -1,0 +1,136 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct BenchRtosState {
+	k: Kernel
+	irq: MockIrqController
+	hook: MockContextHook
+	mtx: I32
+	qid: I32
+	low: I32
+	high: I32
+	now: U64
+}
+
+@Bench
+fun BenchRtosScheduleYield(b: ^testing.Bench) {
+	var k = Kernel.New(KernelConfig.Preemptive(10u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	let t1 = match k.SpawnTask(5u8, 10u32, var irq, var hook) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let t2 = match k.SpawnTask(5u8, 10u32, var irq, var hook) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = k.Schedule(var irq, var hook)
+	let st = box BenchRtosState{
+		k: k
+		irq: irq
+		hook: hook
+		mtx: INVALID_ID
+		qid: INVALID_ID
+		low: t1
+		high: t2
+		now: 0u64
+	}
+	b.Iter { =>
+		let next = (*st).k.Yield(var (*st).irq, var (*st).hook)
+		(*st).hook.ClearHistory()
+		b.Keep(next)
+	}
+}
+
+@Bench
+fun BenchRtosPriorityInheritance(b: ^testing.Bench) {
+	var k = Kernel.New(KernelConfig.Preemptive(10u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	let mtx = match k.CreateMutex() {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let low = match k.SpawnTask(20u8, 10u32, var irq, var hook) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	let high = match k.SpawnTask(2u8, 10u32, var irq, var hook) {
+		.Ok(id) => id
+		.Err(e) => panic e.ToString()
+	}
+	_ = k.Schedule(var irq, var hook)
+	let st = box BenchRtosState{
+		k: k
+		irq: irq
+		hook: hook
+		mtx: mtx
+		qid: INVALID_ID
+		low: low
+		high: high
+		now: 0u64
+	}
+	b.Iter { =>
+		_ = (*st).k.SuspendTask((*st).high, var (*st).irq)
+		_ = (*st).k.Schedule(var (*st).irq, var (*st).hook)
+		_ = (*st).k.MutexLock((*st).mtx, WAIT_FOREVER, 0u64, var (*st).irq)
+		_ = (*st).k.ResumeTask((*st).high, var (*st).irq)
+		_ = (*st).k.Schedule(var (*st).irq, var (*st).hook)
+		_ = (*st).k.MutexLock((*st).mtx, WAIT_FOREVER, 0u64, var (*st).irq)
+		let boosted = (*st).k.TaskEffectivePriority((*st).low)
+		_ = (*st).k.Schedule(var (*st).irq, var (*st).hook)
+		_ = (*st).k.MutexUnlock((*st).mtx, var (*st).irq)
+		_ = (*st).k.Schedule(var (*st).irq, var (*st).hook)
+		_ = (*st).k.MutexUnlock((*st).mtx, var (*st).irq)
+		(*st).hook.ClearHistory()
+		b.Keep(boosted as I64)
+	}
+	// High suspends so low acquires mutex, then high resumes and triggers PI.
+}
+
+struct BenchTimerState {
+	wheel: TimerWheel
+	now: U64
+	ev: Array[TimerEvent, 8]
+}
+
+@Bench
+fun BenchRtosTimerWheelAdvance(b: ^testing.Bench) {
+	var wheel = TimerWheel.New()
+	var i: U64 = 0u64
+	for i < 8u64 {
+		let tid = match wheel.Create(i) {
+			.Ok(id) => id
+			.Err(e) => panic e.ToString()
+		}
+		_ = wheel.StartPeriodic(tid, 0u64, 10u64 + i * 5u64)
+		i += 1u64
+	}
+	let st = box BenchTimerState{ wheel: wheel; now: 0u64; ev: Array.Zero() }
+	b.Iter { =>
+		(*st).now += 15u64
+		let fired = (*st).wheel.Advance((*st).now, (*st).ev.AsSlice())
+		b.Keep(fired)
+	}
+}
+
+struct BenchRingState {
+	q: RingQueue
+	seq: U64
+}
+
+@Bench
+fun BenchRtosRingQueueSendRecv(b: ^testing.Bench) {
+	let st = box BenchRingState{ q: RingQueue.Default(); seq: 0u64 }
+	b.Iter { =>
+		(*st).seq += 1u64
+		_ = (*st).q.TrySend(Message.New(1u32, (*st).seq))
+		let v = match (*st).q.TryRecv() {
+			.Ok(m) => m.payload
+			.Err(_) => 0u64
+		}
+		b.Keep(v)
+	}
+}

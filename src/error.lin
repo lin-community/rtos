@@ -1,0 +1,165 @@
+//! Error types, constants, O(1) priority bit-scan, and wraparound-safe modular tick math for `rtos`.
+@file:NoGC
+
+/// Maximum number of concurrent tasks supported by the fixed-capacity static task table.
+pub const MAX_TASKS: I64 = 32
+
+/// Number of distinct priority levels (`0` = highest real-time priority, `31` = lowest / idle).
+pub const PRIORITY_LEVELS: I64 = 32
+
+/// Highest real-time priority level.
+pub const PRIORITY_HIGHEST: U8 = 0u8
+
+/// Lowest (idle) priority level.
+pub const PRIORITY_LOWEST: U8 = 31u8
+
+/// Maximum number of static priority-inheritance mutexes.
+pub const MAX_MUTEXES: I64 = 16
+
+/// Maximum number of static tickless software timers.
+pub const MAX_TIMERS: I64 = 32
+
+/// Maximum number of static bounded message queues.
+pub const MAX_QUEUES: I64 = 8
+
+/// Fixed ring-buffer capacity (in messages) of each message queue.
+pub const QUEUE_CAPACITY: I64 = 16
+
+/// Maximum number of static counting semaphores.
+pub const MAX_SEMAPHORES: I64 = 16
+
+/// Maximum number of static 32-bit event flag groups.
+pub const MAX_EVENT_GROUPS: I64 = 16
+
+/// Maximum number of watched software watchdog channels.
+pub const MAX_WATCHDOGS: I64 = 16
+
+/// Sentinel task / object identifier denoting no task or no linked-list neighbor.
+pub const INVALID_ID: I32 = -1i32
+
+/// Half of the 64-bit tick space used for wraparound-safe modular deadline comparison.
+pub const TICK_HALF_RANGE: U64 = 0x8000_0000_0000_0000u64
+
+/// Special timeout value indicating an infinite (no-deadline) wait.
+pub const WAIT_FOREVER: U64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+/// Special timeout value indicating a non-blocking attempt.
+pub const NO_WAIT: U64 = 0u64
+
+/// Categorized error kinds returned by `rtos` kernel and primitive operations.
+pub enum RtosErrorKind {
+	InvalidInput
+	OutOfRange
+	CapacityFull
+	NotFound
+	InvalidState
+	WouldBlock
+	Timeout
+	NotOwner
+	Deadlock
+	Overflow
+	WatchdogExpired
+}
+
+def RtosErrorKind: Eq, ToString {
+	pub fun Eq(self, other: RtosErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.InvalidInput => 0u8
+			.OutOfRange => 1u8
+			.CapacityFull => 2u8
+			.NotFound => 3u8
+			.InvalidState => 4u8
+			.WouldBlock => 5u8
+			.Timeout => 6u8
+			.NotOwner => 7u8
+			.Deadlock => 8u8
+			.Overflow => 9u8
+			.WatchdogExpired => 10u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidInput => "invalid_input"
+			.OutOfRange => "out_of_range"
+			.CapacityFull => "capacity_full"
+			.NotFound => "not_found"
+			.InvalidState => "invalid_state"
+			.WouldBlock => "would_block"
+			.Timeout => "timeout"
+			.NotOwner => "not_owner"
+			.Deadlock => "deadlock"
+			.Overflow => "overflow"
+			.WatchdogExpired => "watchdog_expired"
+		}
+	}
+}
+
+/// Structured error returned by all `rtos` operations.
+pub struct RtosError {
+	pub kind: RtosErrorKind
+	pub message: String
+}
+
+def RtosError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+/// Constructs an `RtosError` with a static diagnostic message (zero heap allocation).
+@Inline
+pub fun NewRtosError(kind: RtosErrorKind, message: String) -> RtosError {
+	RtosError{ kind: kind; message: message }
+}
+
+/// Returns true when modular 64-bit counter `now` has reached or passed `deadline`.
+/// Safe across `U64` wraparound as long as durations remain strictly less than `2^63` ticks.
+@Inline
+pub fun TickReached(now: U64, deadline: U64) -> Bool {
+	now - deadline < TICK_HALF_RANGE
+}
+
+/// Returns the unsigned ticks remaining from `now` until `deadline`, or `0` if already reached.
+@Inline
+pub fun TickRemaining(now: U64, deadline: U64) -> U64 {
+	if TickReached(now, deadline) {
+		return 0u64
+	}
+	deadline - now
+}
+
+/// Returns the index (`0..31`) of the lowest set bit in a non-zero 32-bit priority bitmap in O(1).
+/// Returns `-1` when `mask == 0`.
+@Inline
+pub fun LowestPriorityBit(mask: U32) -> I32 {
+	if mask == 0u32 {
+		return INVALID_ID
+	}
+	var x = mask
+	var n: I32 = 0i32
+	if (x & 0x0000_FFFFu32) == 0u32 {
+		n += 16i32
+		x = x >> 16u32
+	}
+	if (x & 0x0000_00FFu32) == 0u32 {
+		n += 8i32
+		x = x >> 8u32
+	}
+	if (x & 0x0000_000Fu32) == 0u32 {
+		n += 4i32
+		x = x >> 4u32
+	}
+	if (x & 0x0000_0003u32) == 0u32 {
+		n += 2i32
+		x = x >> 2u32
+	}
+	if (x & 0x0000_0001u32) == 0u32 {
+		n += 1i32
+	}
+	n
+}

@@ -1,0 +1,241 @@
+//! Zero-GC `@NoGC` hardware abstraction DIP traits (`IrqController`, `SystemClock`, `ContextHook`)
+//! and deterministic in-memory mocks for freestanding testing and simulation.
+@file:NoGC
+
+/// Hardware interrupt and critical-section controller DIP contract.
+pub trait IrqController {
+	/// Masks interrupts and returns the previous hardware interrupt state token.
+	pub fun EnterCritical(var self) -> U32
+
+	/// Restores the interrupt state returned by `EnterCritical`.
+	pub fun ExitCritical(var self, savedState: U32)
+
+	/// Signals a deferred software context-switch exception (e.g. Cortex-M PendSV / RISC-V MSIP).
+	pub fun TriggerPendSv(var self)
+
+	/// Enables a specific external IRQ line.
+	pub fun EnableIrq(var self, irq: U32)
+
+	/// Disables a specific external IRQ line.
+	pub fun DisableIrq(var self, irq: U32)
+}
+
+/// Monotonic tickless hardware clock / comparator DIP contract.
+pub trait SystemClock {
+	/// Returns the current monotonic hardware tick count (wrapping 64-bit).
+	pub fun NowTicks(self) -> U64
+
+	/// Returns the clock frequency in ticks per second (Hz).
+	pub fun TickFreqHz(self) -> U64
+
+	/// Programs the hardware wakeup comparator `deltaTicks` into the future for tickless sleep.
+	pub fun ProgramWakeup(var self, deltaTicks: U64)
+
+	/// Halts the CPU core until the next interrupt (`WFI` / `HLT`).
+	pub fun WaitForInterrupt(var self)
+}
+
+/// Architecture context-switch and lifecycle observer DIP contract.
+pub trait ContextHook {
+	/// Invoked when the scheduler switches execution from `fromTask` to `toTask`.
+	pub fun OnContextSwitch(var self, fromTask: I32, toTask: I32)
+
+	/// Invoked when a task is spawned into the static task table.
+	pub fun OnTaskCreate(var self, taskId: I32, priority: U8)
+
+	/// Invoked when a task terminates.
+	pub fun OnTaskExit(var self, taskId: I32)
+
+	/// Invoked when no task is runnable and the kernel enters tickless idle for `sleepTicks`.
+	pub fun OnIdle(var self, sleepTicks: U64)
+}
+
+/// Deterministic zero-GC mock `IrqController` tracking nesting depth, IRQ enable mask, and PendSV count.
+pub struct MockIrqController {
+	pub nestingDepth: U32
+	pub maxNestingDepth: U32
+	pub criticalCount: U64
+	pub pendSvCount: U64
+	pub pendSvPending: Bool
+	pub enabledIrqMask: U64
+}
+
+def MockIrqController {
+	pub fun New() -> MockIrqController {
+		MockIrqController{
+			nestingDepth: 0u32
+			maxNestingDepth: 0u32
+			criticalCount: 0u64
+			pendSvCount: 0u64
+			pendSvPending: false
+			enabledIrqMask: 0u64
+		}
+	}
+
+	pub fun ClearPendSv(var self) {
+		self.pendSvPending = false
+	}
+}
+
+def MockIrqController: IrqController {
+	pub fun EnterCritical(var self) -> U32 {
+		let prev = self.nestingDepth
+		self.nestingDepth += 1u32
+		if self.nestingDepth > self.maxNestingDepth {
+			self.maxNestingDepth = self.nestingDepth
+		}
+		self.criticalCount += 1u64
+		prev
+	}
+
+	pub fun ExitCritical(var self, savedState: U32) {
+		self.nestingDepth = savedState
+	}
+
+	pub fun TriggerPendSv(var self) {
+		self.pendSvCount += 1u64
+		self.pendSvPending = true
+	}
+
+	pub fun EnableIrq(var self, irq: U32) {
+		if irq < 64u32 {
+			self.enabledIrqMask = self.enabledIrqMask | (1u64 << (irq as U64))
+		}
+	}
+
+	pub fun DisableIrq(var self, irq: U32) {
+		if irq < 64u32 {
+			self.enabledIrqMask = self.enabledIrqMask & ~(1u64 << (irq as U64))
+		}
+	}
+}
+
+/// Deterministic zero-GC mock `SystemClock` for tickless and wraparound testing.
+pub struct MockSystemClock {
+	pub now: U64
+	pub freqHz: U64
+	pub lastWakeupDelta: U64
+	pub hasWakeup: Bool
+	pub wakeupProgramCount: U64
+	pub wfiCount: U64
+}
+
+def MockSystemClock {
+	pub fun New(initialTicks: U64, freqHz: U64) -> MockSystemClock {
+		let hz = if freqHz == 0u64 { 1000u64 } else { freqHz }
+		MockSystemClock{
+			now: initialTicks
+			freqHz: hz
+			lastWakeupDelta: 0u64
+			hasWakeup: false
+			wakeupProgramCount: 0u64
+			wfiCount: 0u64
+		}
+	}
+
+	/// Advances the simulated hardware clock by `deltaTicks` (wrapping modulo `2^64`).
+	pub fun Advance(var self, deltaTicks: U64) {
+		self.now = self.now + deltaTicks
+	}
+
+	/// Sets the simulated hardware tick counter directly.
+	pub fun SetTicks(var self, ticks: U64) {
+		self.now = ticks
+	}
+}
+
+def MockSystemClock: SystemClock {
+	pub fun NowTicks(self) -> U64 {
+		self.now
+	}
+
+	pub fun TickFreqHz(self) -> U64 {
+		self.freqHz
+	}
+
+	pub fun ProgramWakeup(var self, deltaTicks: U64) {
+		self.lastWakeupDelta = deltaTicks
+		self.hasWakeup = true
+		self.wakeupProgramCount += 1u64
+	}
+
+	pub fun WaitForInterrupt(var self) {
+		self.wfiCount += 1u64
+	}
+}
+
+/// Record of a single task context switch observed by `MockContextHook`.
+pub struct SwitchRecord {
+	pub fromTask: I32
+	pub toTask: I32
+}
+
+/// Fixed-capacity ring capacity for `MockContextHook` switch history.
+pub const SWITCH_HISTORY_CAP: I64 = 64
+
+/// Deterministic zero-GC `ContextHook` recording task switches, spawns, exits, and idle durations.
+pub struct MockContextHook {
+	pub switchCount: U64
+	pub createCount: U64
+	pub exitCount: U64
+	pub idleCount: U64
+	pub totalIdleTicks: U64
+	pub lastFrom: I32
+	pub lastTo: I32
+	pub historyLen: I64
+	pub history: Array[SwitchRecord, 64]
+}
+
+def MockContextHook {
+	pub fun New() -> MockContextHook {
+		MockContextHook{
+			switchCount: 0u64
+			createCount: 0u64
+			exitCount: 0u64
+			idleCount: 0u64
+			totalIdleTicks: 0u64
+			lastFrom: INVALID_ID
+			lastTo: INVALID_ID
+			historyLen: 0
+			history: Array.Zero()
+		}
+	}
+
+	/// Returns the `idx`-th recorded switch (up to `SWITCH_HISTORY_CAP`).
+	pub fun HistoryAt(self, idx: I64) -> SwitchRecord {
+		self.history[idx]
+	}
+
+	/// Clears the switch history buffer while keeping cumulative counters intact.
+	pub fun ClearHistory(var self) {
+		self.historyLen = 0
+	}
+}
+
+def MockContextHook: ContextHook {
+	pub fun OnContextSwitch(var self, fromTask: I32, toTask: I32) {
+		self.switchCount += 1u64
+		self.lastFrom = fromTask
+		self.lastTo = toTask
+		if self.historyLen < SWITCH_HISTORY_CAP {
+			self.history[self.historyLen] = SwitchRecord{ fromTask: fromTask; toTask: toTask }
+			self.historyLen += 1
+		}
+	}
+
+	pub fun OnTaskCreate(var self, taskId: I32, priority: U8) {
+		_ = taskId
+		_ = priority
+		self.createCount += 1u64
+	}
+
+	pub fun OnTaskExit(var self, taskId: I32) {
+		_ = taskId
+		self.exitCount += 1u64
+	}
+
+	pub fun OnIdle(var self, sleepTicks: U64) {
+		self.idleCount += 1u64
+		self.totalIdleTicks += sleepTicks
+	}
+}

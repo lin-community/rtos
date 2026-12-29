@@ -1,0 +1,448 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ExpectOk[T, E](res: T ! E) -> T where E: ToString {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic e.ToString()
+	}
+}
+
+@Test
+fun TestPriorityBitmapO1Selection(t: ^testing.Test) {
+	t.Equal(LowestPriorityBit(0u32), INVALID_ID)
+	var p: U32 = 0u32
+	for p < 32u32 {
+		let mask = 1u32 << p
+		t.Equal(LowestPriorityBit(mask), p as I32)
+		let maskWithUpper = mask | (0xFFFF_FFFFu32 << p)
+		t.Equal(LowestPriorityBit(maskWithUpper), p as I32)
+		p += 1u32
+	}
+}
+
+@Test
+fun TestPreemptivePriorityAndRoundRobin(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(5u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let low = ExpectOk(k.SpawnTask(20u8, 5u32, var irq, var hook))
+	let midA = ExpectOk(k.SpawnTask(10u8, 5u32, var irq, var hook))
+	let midB = ExpectOk(k.SpawnTask(10u8, 5u32, var irq, var hook))
+	let high = ExpectOk(k.SpawnTask(2u8, 5u32, var irq, var hook))
+	t.Equal(k.TaskCount(), 4i32)
+	t.Equal(hook.createCount, 4u64)
+
+	// Highest priority task (prio 2) is picked first.
+	t.Equal(k.Schedule(var irq, var hook), high)
+	t.Equal(k.TaskStateOf(high), TaskState.Running)
+
+	// Sleep high task -> midA runs next.
+	ExpectOk(k.SleepTicks(0u64, 100u64, var irq))
+	t.Equal(k.Schedule(var irq, var hook), midA)
+
+	// Advance 5 ticks -> midA's time slice expires, round-robin rotates to midB.
+	k.AdvanceTime(0u64, var irq)
+	k.AdvanceTime(5u64, var irq)
+	t.Assert(k.NeedsReschedule())
+	t.Equal(k.Schedule(var irq, var hook), midB)
+
+	// Explicit Yield rotates midB back to midA.
+	t.Equal(k.Yield(var irq, var hook), midA)
+	t.Equal(k.TaskRunTicks(midA), 5u64)
+
+	// Suspend midA and midB -> low runs.
+	ExpectOk(k.SuspendTask(midA, var irq))
+	ExpectOk(k.SuspendTask(midB, var irq))
+	t.Equal(k.Schedule(var irq, var hook), low)
+
+	// Advance to tick 100 -> high wakes up and preempts low.
+	k.AdvanceTime(100u64, var irq)
+	t.Assert(k.NeedsReschedule())
+	t.Equal(k.Schedule(var irq, var hook), high)
+	t.Equal(k.TaskStateOf(low), TaskState.Ready)
+
+	// Terminate high -> low resumes.
+	ExpectOk(k.TerminateTask(high, var irq, var hook))
+	t.Equal(hook.exitCount, 1u64)
+	t.Equal(k.Schedule(var irq, var hook), low)
+	t.Equal(irq.nestingDepth, 0u32)
+}
+
+@Test
+fun TestCooperativeModeNoPreemptionUntilYield(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Cooperative())
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let low = ExpectOk(k.SpawnTask(20u8, 0u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), low)
+	irq.ClearPendSv()
+
+	let high = ExpectOk(k.SpawnTask(1u8, 0u32, var irq, var hook))
+	// In cooperative mode, spawning high does NOT request PendSV preemption.
+	t.Assert(!irq.pendSvPending)
+	t.Equal(k.CurrentTask(), low)
+
+	// Yield voluntarily hands off to high.
+	t.Equal(k.Yield(var irq, var hook), high)
+}
+
+@Test
+fun TestPriorityInheritancePreventsInversion(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(10u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let mtx = ExpectOk(k.CreateMutex())
+	let low = ExpectOk(k.SpawnTask(20u8, 10u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), low)
+
+	// Low acquires mutex.
+	let acq = ExpectOk(k.MutexLock(mtx, WAIT_FOREVER, 0u64, var irq))
+	t.Equal(acq, WaitOutcome.Acquired)
+	t.Equal(k.MutexOwner(mtx), low)
+
+	// Medium (prio 10) and High (prio 2) arrive; High runs first.
+	let med = ExpectOk(k.SpawnTask(10u8, 10u32, var irq, var hook))
+	let high = ExpectOk(k.SpawnTask(2u8, 10u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), high)
+
+	// High attempts to lock mutex held by Low -> High blocks, Low inherits prio 2!
+	let blocked = ExpectOk(k.MutexLock(mtx, WAIT_FOREVER, 0u64, var irq))
+	t.Equal(blocked, WaitOutcome.Blocked)
+	t.Equal(k.TaskEffectivePriority(low), 2u8)
+	t.Equal(k.TaskBasePriority(low), 20u8)
+	t.Equal(k.MutexInheritCount(mtx), 1u64)
+
+	// Scheduler MUST pick boosted Low (effective prio 2) ahead of Medium (prio 10)!
+	t.Equal(k.Schedule(var irq, var hook), low)
+	t.Equal(k.TaskStateOf(med), TaskState.Ready)
+
+	// Low unlocks mutex -> Low restores base priority 20, ownership transfers to High,
+	// and High immediately preempts Low!
+	ExpectOk(k.MutexUnlock(mtx, var irq))
+	t.Equal(k.TaskEffectivePriority(low), 20u8)
+	t.Equal(k.MutexOwner(mtx), high)
+	t.Assert(k.NeedsReschedule())
+	t.Equal(k.Schedule(var irq, var hook), high)
+
+	// High unlocks and terminates -> Medium now runs ahead of Low.
+	ExpectOk(k.MutexUnlock(mtx, var irq))
+	ExpectOk(k.TerminateTask(high, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), med)
+}
+
+@Test
+fun TestTransitivePriorityInheritanceAndNestedMutex(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(10u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let m1 = ExpectOk(k.CreateMutex())
+	let m2 = ExpectOk(k.CreateMutex())
+	let m3 = ExpectOk(k.CreateMutex())
+
+	// Low acquires m1 and m3.
+	let low = ExpectOk(k.SpawnTask(25u8, 10u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), low)
+	t.Equal(ExpectOk(k.MutexLock(m1, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(ExpectOk(k.MutexLock(m3, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Acquired)
+
+	// Mid acquires m2, then blocks on m1 (boosting low to 12).
+	let mid = ExpectOk(k.SpawnTask(12u8, 10u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), mid)
+	t.Equal(ExpectOk(k.MutexLock(m2, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(ExpectOk(k.MutexLock(m1, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Blocked)
+	t.Equal(k.TaskEffectivePriority(low), 12u8)
+
+	// High blocks on m2 -> transitively boosts BOTH mid and low to prio 1!
+	let high = ExpectOk(k.SpawnTask(1u8, 10u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), high)
+	t.Equal(ExpectOk(k.MutexLock(m2, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Blocked)
+	t.Equal(k.TaskEffectivePriority(mid), 1u8)
+	t.Equal(k.TaskEffectivePriority(low), 1u8)
+
+	// Another waiter (prio 8) is ready while low is boosted to prio 1.
+	let mid2 = ExpectOk(k.SpawnTask(8u8, 10u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), low)
+	// Recursive lock by owner returns Deadlock.
+	match k.MutexLock(m1, WAIT_FOREVER, 0u64, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.Deadlock)
+		.Ok(_) => panic "expected recursive deadlock error"
+	}
+
+	// Low releases m1 -> low drops back to 25, mid gets m1 and still has prio 1!
+	ExpectOk(k.MutexUnlock(m1, var irq))
+	t.Equal(k.TaskEffectivePriority(low), 25u8)
+	t.Equal(k.MutexOwner(m1), mid)
+	t.Equal(k.TaskEffectivePriority(mid), 1u8)
+
+	// Mid runs ahead of mid2 (prio 8), releases m2 -> mid drops to 12, high gets m2 and preempts!
+	t.Equal(k.Schedule(var irq, var hook), mid)
+	ExpectOk(k.MutexUnlock(m2, var irq))
+	t.Equal(k.TaskEffectivePriority(mid), 12u8)
+	t.Equal(k.Schedule(var irq, var hook), high)
+	_ = mid2
+}
+
+@Test
+fun TestTicklessTimersAndU64Wraparound(t: ^testing.Test) {
+	var wheel = TimerWheel.New()
+	let baseTick: U64 = 0xFFFF_FFFF_FFFF_FFE0u64
+	let tOne = ExpectOk(wheel.Create(101u64))
+	let tPer = ExpectOk(wheel.Create(202u64))
+
+	// Arm across U64 wraparound boundary!
+	ExpectOk(wheel.StartOneShot(tOne, baseTick, 0x30u64))
+	ExpectOk(wheel.StartPeriodic(tPer, baseTick, 0x10u64))
+
+	match wheel.NextExpiryDelta(baseTick) {
+		.Some(d) => t.Equal(d, 0x10u64)
+		.None => panic "expected next expiry delta"
+	}
+
+	let evBuf: Array[TimerEvent, 8] = Array.Zero()
+	// Advance to baseTick + 0x10 (still before wrap: 0xFFFF_FFFF_FFFF_FFF0).
+	let n1 = wheel.Advance(baseTick + 0x10u64, evBuf.AsSlice())
+	t.Equal(n1, 1)
+	t.Equal(evBuf[0].timerId, tPer)
+	t.Equal(evBuf[0].userTag, 202u64)
+
+	// Advance past wraparound to 0x0000_0000_0000_0010 (baseTick + 0x30): both tOne and tPer fire!
+	let n2 = wheel.Advance(baseTick + 0x30u64, evBuf.AsSlice())
+	t.Equal(n2, 2)
+	t.Equal(wheel.ArmedCount(), 1i32)
+	t.Equal(wheel.TimerFiredCount(tOne), 1u64)
+	t.Equal(wheel.TimerFiredCount(tPer), 2u64)
+
+	// Next expiry for periodic timer should be exactly 0x10 ticks after wrap.
+	match wheel.NextExpiryDelta(baseTick + 0x30u64) {
+		.Some(d) => t.Equal(d, 0x10u64)
+		.None => panic "expected periodic next expiry"
+	}
+
+	ExpectOk(wheel.Stop(tPer))
+	t.Equal(wheel.ArmedCount(), 0i32)
+	match wheel.NextExpiryDelta(baseTick + 0x30u64) {
+		.None => {}
+		.Some(_) => panic "expected no armed timers"
+	}
+}
+
+@Test
+fun TestTicklessIdleStepAndWakeupCalculation(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	var clk = MockSystemClock.New(1000u64, 1000u64)
+
+	let worker = ExpectOk(k.SpawnTask(5u8, 0u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), worker)
+
+	let tid = ExpectOk(k.TimerCreate(77u64))
+	ExpectOk(k.TimerStartOneShot(tid, clk.NowTicks(), 40u64))
+
+	// Worker sleeps for 120 ticks -> nearest event is software timer at +40 ticks.
+	ExpectOk(k.SleepTicks(clk.NowTicks(), 120u64, var irq))
+	t.Equal(k.Schedule(var irq, var hook), INVALID_ID)
+
+	let sleep1 = k.IdleStep(var clk, var hook)
+	t.Equal(sleep1, 40u64)
+	t.Equal(clk.lastWakeupDelta, 40u64)
+	t.Equal(clk.wfiCount, 1u64)
+	t.Equal(hook.idleCount, 1u64)
+	t.Equal(hook.totalIdleTicks, 40u64)
+
+	// Jump clock directly by 40 ticks, fire timer -> next wakeup should now be 80 ticks (worker).
+	clk.Advance(40u64)
+	let evBuf: Array[TimerEvent, 4] = Array.Zero()
+	t.Equal(k.AdvanceTimers(clk.NowTicks(), evBuf.AsSlice()), 1)
+	k.AdvanceTime(clk.NowTicks(), var irq)
+	let sleep2 = k.IdleStep(var clk, var hook)
+	t.Equal(sleep2, 80u64)
+
+	// Jump clock by 80 ticks -> worker wakes cleanly!
+	clk.Advance(80u64)
+	k.AdvanceTime(clk.NowTicks(), var irq)
+	t.Equal(k.Schedule(var irq, var hook), worker)
+}
+
+@Test
+fun TestBoundedIpcQueueBackpressureOverflowAndTimeout(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let qid = ExpectOk(k.CreateQueue(2))
+	let prod = ExpectOk(k.SpawnTask(5u8, 0u32, var irq, var hook))
+	let cons = ExpectOk(k.SpawnTask(10u8, 0u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), prod)
+
+	// Fill capacity=2 queue.
+	t.Equal(ExpectOk(k.QueueSend(qid, Message.New(1u32, 100u64), NO_WAIT, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(ExpectOk(k.QueueSend(qid, Message.New(2u32, 200u64), NO_WAIT, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(k.QueueLen(qid), 2)
+
+	// Non-blocking overflow returns WouldBlock and increments dropped counter.
+	match k.QueueSend(qid, Message.New(3u32, 300u64), NO_WAIT, 0u64, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.WouldBlock)
+		.Ok(_) => panic "expected WouldBlock on full queue"
+	}
+	t.Equal(k.QueueDroppedCount(qid), 1u64)
+
+	// Blocking send applies backpressure -> producer blocks, consumer runs and pops item 1,
+	// automatically waking producer and pushing item 3 into the ring!
+	t.Equal(ExpectOk(k.QueueSend(qid, Message.New(3u32, 300u64), 50u64, 10u64, var irq)), WaitOutcome.Blocked)
+	t.Equal(k.TaskStateOf(prod), TaskState.BlockedQueueSend)
+	t.Equal(k.Schedule(var irq, var hook), cons)
+
+	match ExpectOk(k.QueueRecv(qid, NO_WAIT, 10u64, var irq)) {
+		.Received(m) => t.Equal(m.payload, 100u64)
+		.Blocked => panic "expected message 1"
+	}
+	t.Equal(k.TaskStateOf(prod), TaskState.Ready)
+	t.Equal(k.QueueLen(qid), 2)
+
+	// Drain remaining messages 2 and 3.
+	match ExpectOk(k.QueueRecv(qid, NO_WAIT, 10u64, var irq)) {
+		.Received(m) => t.Equal(m.payload, 200u64)
+		.Blocked => panic "expected message 2"
+	}
+	match ExpectOk(k.QueueRecv(qid, NO_WAIT, 10u64, var irq)) {
+		.Received(m) => t.Equal(m.payload, 300u64)
+		.Blocked => panic "expected message 3"
+	}
+
+	// Empty queue blocking recv with timeout expires cleanly.
+	match ExpectOk(k.QueueRecv(qid, 25u64, 10u64, var irq)) {
+		.Blocked => {}
+		.Received(_) => panic "expected Blocked on empty queue"
+	}
+	t.Equal(k.TaskStateOf(cons), TaskState.BlockedQueueRecv)
+	k.AdvanceTime(35u64, var irq)
+	t.Equal(k.TaskStateOf(cons), TaskState.Ready)
+	t.Assert(k.TaskTimedOut(cons))
+}
+
+@Test
+fun TestSemaphoreAndEventFlags(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let sem = ExpectOk(k.CreateSem(1i32, 2i32))
+	let tHigh = ExpectOk(k.SpawnTask(3u8, 0u32, var irq, var hook))
+	let tLow = ExpectOk(k.SpawnTask(15u8, 0u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), tHigh)
+
+	// Take initial token, then block on second take.
+	t.Equal(ExpectOk(k.SemTake(sem, NO_WAIT, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(k.SemCount(sem), 0i32)
+	t.Equal(ExpectOk(k.SemTake(sem, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Blocked)
+
+	// Low runs, gives token -> wakes tHigh immediately.
+	t.Equal(k.Schedule(var irq, var hook), tLow)
+	ExpectOk(k.SemGive(sem, var irq))
+	t.Equal(k.TaskStateOf(tHigh), TaskState.Ready)
+	t.Assert(k.NeedsReschedule())
+
+	// Give up to maxCount=2, third give returns Overflow.
+	ExpectOk(k.SemGive(sem, var irq))
+	ExpectOk(k.SemGive(sem, var irq))
+	match k.SemGive(sem, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.Overflow)
+		.Ok(_) => panic "expected semaphore overflow error"
+	}
+
+	// Event flags: WaitAll + ClearOnExit.
+	let eg = ExpectOk(k.CreateEventGroup())
+	t.Equal(k.Schedule(var irq, var hook), tHigh)
+	match ExpectOk(k.EventWait(eg, 0x05u32, true, true, WAIT_FOREVER, 0u64, var irq)) {
+		.Blocked => {}
+		.Matched(_) => panic "expected blocked event wait"
+	}
+	t.Equal(k.Schedule(var irq, var hook), tLow)
+	// Setting only bit 0 does not satisfy WaitAll(0x05).
+	t.Equal(ExpectOk(k.EventSet(eg, 0x01u32, var irq)), 0i32)
+	t.Equal(k.TaskStateOf(tHigh), TaskState.BlockedEvent)
+	// Setting bit 2 completes 0x05 -> wakes tHigh and clears bits on exit.
+	t.Equal(ExpectOk(k.EventSet(eg, 0x04u32, var irq)), 1i32)
+	t.Equal(k.TaskStateOf(tHigh), TaskState.Ready)
+	t.Equal(k.TaskMatchedEvents(tHigh), 0x05u32)
+	t.Equal(k.EventBits(eg), 0u32)
+}
+
+@Test
+fun TestSoftwareWatchdogExpiryAndWraparound(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	let startTick: U64 = 0xFFFF_FFFF_FFFF_FFF0u64
+	let t1 = ExpectOk(k.SpawnTask(4u8, 0u32, var irq, var hook))
+	let w1 = ExpectOk(k.WatchdogRegister(t1, 30u64, startTick))
+	let w2 = ExpectOk(k.WatchdogRegister(t1, 50u64, startTick))
+
+	// Tickless wakeup must not oversleep watchdog w1 (+30).
+	match k.NextWakeupDelta(startTick) {
+		.Some(d) => t.Equal(d, 30u64)
+		.None => panic "expected watchdog wakeup delta"
+	}
+
+	// Feed w1 at +20 (crossing wraparound to 0x0000_0000_0000_0004).
+	let t20 = startTick + 20u64
+	k.AdvanceTime(t20, var irq)
+	t.Equal(k.WatchdogExpiredMask(), 0u32)
+	ExpectOk(k.WatchdogFeed(w1, t20))
+
+	// Feed w1 again at +45 so w1 stays alive while w2 expires at +50.
+	let t45 = startTick + 45u64
+	k.AdvanceTime(t45, var irq)
+	t.Equal(k.WatchdogExpiredMask(), 0u32)
+	ExpectOk(k.WatchdogFeed(w1, t45))
+
+	let t50 = startTick + 50u64
+	k.AdvanceTime(t50, var irq)
+	t.Assert(!k.WatchdogIsExpired(w1))
+	t.Assert(k.WatchdogIsExpired(w2))
+	t.Equal(k.WatchdogExpiredMask(), 1u32 << (w2 as U32))
+
+	// Feeding w2 clears its expired bit cleanly.
+	ExpectOk(k.WatchdogFeed(w2, t50))
+	t.Equal(k.WatchdogExpiredMask(), 0u32)
+}
+
+@Test
+fun TestCapacityExhaustionAndInvalidHandles(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	// Out-of-range priority rejected.
+	match k.SpawnTask(32u8, 0u32, var irq, var hook) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.OutOfRange)
+		.Ok(_) => panic "expected OutOfRange priority"
+	}
+	// Fill all MAX_TASKS slots, next spawn fails with CapacityFull.
+	var i: I64 = 0
+	for i < MAX_TASKS {
+		_ = ExpectOk(k.SpawnTask((i % PRIORITY_LEVELS) as U8, 0u32, var irq, var hook))
+		i += 1
+	}
+	match k.SpawnTask(1u8, 0u32, var irq, var hook) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.CapacityFull)
+		.Ok(_) => panic "expected CapacityFull"
+	}
+	// Invalid mutex/queue/sem/event IDs return NotFound without panicking.
+	match k.MutexUnlock(99i32, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.NotFound)
+		.Ok(_) => panic "expected NotFound"
+	}
+	match k.SemGive(-1i32, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.NotFound)
+		.Ok(_) => panic "expected NotFound"
+	}
+}
