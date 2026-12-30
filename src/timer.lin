@@ -59,6 +59,7 @@ def TimerSlot {
 /// Fixed-capacity zero-GC tickless timer wheel supporting `MAX_TIMERS` concurrent timers.
 pub struct TimerWheel {
 	slots: Array[TimerSlot, 32]
+	highWater: I64 = 0
 	activeCount: I32
 	totalFired: U64
 }
@@ -66,7 +67,12 @@ pub struct TimerWheel {
 def TimerWheel {
 	/// Creates an empty `TimerWheel`.
 	pub fun New() -> TimerWheel {
-		TimerWheel{ slots: Array.Zero(); activeCount: 0i32; totalFired: 0u64 }
+		TimerWheel{
+			slots: Array.Zero()
+			highWater: 0
+			activeCount: 0i32
+			totalFired: 0u64
+		}
 	}
 
 	/// Allocates a new timer slot with an arbitrary caller `userTag`.
@@ -78,6 +84,9 @@ def TimerWheel {
 				slot.allocated = true
 				slot.userTag = userTag
 				self.slots[i] = slot
+				if i + 1 > self.highWater {
+					self.highWater = i + 1
+				}
 				return .Ok(i as I32)
 			}
 			i += 1
@@ -187,9 +196,10 @@ def TimerWheel {
 		}
 		var found = false
 		var minDelta: U64 = 0u64
+		let limit = self.highWater
 		var i: I64 = 0
-		for i < MAX_TIMERS {
-			if self.slots[i].allocated && self.slots[i].armed {
+		for i < limit {
+			if self.slots[i].armed {
 				let rem = TickRemaining(nowTicks, self.slots[i].deadline)
 				if !found || rem < minDelta {
 					minDelta = rem
@@ -210,19 +220,21 @@ def TimerWheel {
 		}
 		var written: I64 = 0
 		let outCap = firedOut.Len()
+		let limit = self.highWater
 		var i: I64 = 0
-		for i < MAX_TIMERS {
-			if self.slots[i].allocated && self.slots[i].armed {
+		for i < limit {
+			if self.slots[i].armed {
 				let dl = self.slots[i].deadline
 				if TickReached(nowTicks, dl) {
-					self.slots[i].firedCount += 1u64
+					let fc = self.slots[i].firedCount + 1u64
+					self.slots[i].firedCount = fc
 					self.totalFired += 1u64
 					if written < outCap {
 						firedOut[written] = TimerEvent{
 							timerId: i as I32
 							userTag: self.slots[i].userTag
 							deadline: dl
-							firedCount: self.slots[i].firedCount
+							firedCount: fc
 						}
 						written += 1
 					}
@@ -234,8 +246,11 @@ def TimerWheel {
 						.Periodic => {
 							let period = self.slots[i].periodTicks
 							let overdue = nowTicks - dl
-							let skips = overdue / period
-							let nextDl = dl + (skips + 1u64) * period
+							let nextDl = if overdue < period {
+								dl + period
+							} else {
+								dl + (overdue / period + 1u64) * period
+							}
 							self.slots[i].deadline = nextDl
 						}
 					}

@@ -78,6 +78,7 @@ def MockIrqController {
 }
 
 def MockIrqController: IrqController {
+	@Inline
 	pub fun EnterCritical(var self) -> U32 {
 		let prev = self.nestingDepth
 		self.nestingDepth += 1u32
@@ -88,10 +89,12 @@ def MockIrqController: IrqController {
 		prev
 	}
 
+	@Inline
 	pub fun ExitCritical(var self, savedState: U32) {
 		self.nestingDepth = savedState
 	}
 
+	@Inline
 	pub fun TriggerPendSv(var self) {
 		self.pendSvCount += 1u64
 		self.pendSvPending = true
@@ -207,12 +210,14 @@ def MockContextHook {
 	}
 
 	/// Clears the switch history buffer while keeping cumulative counters intact.
+	@Inline
 	pub fun ClearHistory(var self) {
 		self.historyLen = 0
 	}
 }
 
 def MockContextHook: ContextHook {
+	@Inline
 	pub fun OnContextSwitch(var self, fromTask: I32, toTask: I32) {
 		self.switchCount += 1u64
 		self.lastFrom = fromTask

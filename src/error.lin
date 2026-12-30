@@ -1,6 +1,8 @@
 //! Error types, constants, O(1) priority bit-scan, and wraparound-safe modular tick math for `rtos`.
 @file:NoGC
 
+import core.bits
+
 /// Maximum number of concurrent tasks supported by the fixed-capacity static task table.
 pub const MAX_TASKS: I64 = 32
 
@@ -140,26 +142,5 @@ pub fun LowestPriorityBit(mask: U32) -> I32 {
 	if mask == 0u32 {
 		return INVALID_ID
 	}
-	var x = mask
-	var n: I32 = 0i32
-	if (x & 0x0000_FFFFu32) == 0u32 {
-		n += 16i32
-		x = x >> 16u32
-	}
-	if (x & 0x0000_00FFu32) == 0u32 {
-		n += 8i32
-		x = x >> 8u32
-	}
-	if (x & 0x0000_000Fu32) == 0u32 {
-		n += 4i32
-		x = x >> 4u32
-	}
-	if (x & 0x0000_0003u32) == 0u32 {
-		n += 2i32
-		x = x >> 2u32
-	}
-	if (x & 0x0000_0001u32) == 0u32 {
-		n += 1i32
-	}
-	n
+	bits.TrailingZeros32(mask) as I32
 }

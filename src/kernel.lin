@@ -292,44 +292,51 @@ def Kernel {
 	}
 
 	/// Returns the currently running task ID, or `INVALID_ID` if idle.
+	@Inline
 	pub fun CurrentTask(self) -> I32 {
 		self.currentTask
 	}
 
 	/// Returns the number of active (non-terminated) tasks in the task table.
+	@Inline
 	pub fun TaskCount(self) -> I32 {
 		self.taskCount
 	}
 
 	/// Returns the 32-bit O(1) ready-queue priority bitmap.
+	@Inline
 	pub fun ReadyPriorityMask(self) -> U32 {
 		self.readyPrioMask
 	}
 
 	/// Returns true when the scheduler recommends switching to a higher-priority or next task.
+	@Inline
 	pub fun NeedsReschedule(self) -> Bool {
 		self.needReschedule
 	}
 
 	/// Returns the state of `taskId`, or `.Unused` if out of range.
+	@Inline
 	pub fun TaskStateOf(self, taskId: I32) -> TaskState {
-		if !self.ValidTaskId(taskId) {
+		if taskId < 0i32 || taskId as I64 >= MAX_TASKS || !self.tasks[taskId as I64].active {
 			return .Unused
 		}
 		self.tasks[taskId as I64].state
 	}
 
 	/// Returns the base priority of `taskId`, or `PRIORITY_LOWEST` if invalid.
+	@Inline
 	pub fun TaskBasePriority(self, taskId: I32) -> U8 {
-		if !self.ValidTaskId(taskId) {
+		if taskId < 0i32 || taskId as I64 >= MAX_TASKS || !self.tasks[taskId as I64].active {
 			return PRIORITY_LOWEST
 		}
 		self.tasks[taskId as I64].basePriority
 	}
 
 	/// Returns the current effective priority of `taskId` (reflecting any active priority inheritance).
+	@Inline
 	pub fun TaskEffectivePriority(self, taskId: I32) -> U8 {
-		if !self.ValidTaskId(taskId) {
+		if taskId < 0i32 || taskId as I64 >= MAX_TASKS || !self.tasks[taskId as I64].active {
 			return PRIORITY_LOWEST
 		}
 		self.tasks[taskId as I64].effectivePriority
@@ -353,7 +360,7 @@ def Kernel {
 
 	/// Returns the message delivered to a previously blocked `QueueRecv` task upon wakeup.
 	pub fun TakeTaskReceivedMessage(var self, taskId: I32) -> Option[Message] {
-		if !self.ValidTaskId(taskId) {
+		if !self.ValidTaskIdMut(taskId) {
 			return .None
 		}
 		let idx = taskId as I64
@@ -376,6 +383,7 @@ def Kernel {
 	// Task lifecycle & O(1) ready-queue management
 	// -------------------------------------------------------------------------
 
+	@Inline
 	fun ValidTaskId(self, taskId: I32) -> Bool {
 		if taskId < 0i32 || taskId as I64 >= MAX_TASKS {
 			return false
@@ -383,6 +391,15 @@ def Kernel {
 		self.tasks[taskId as I64].active
 	}
 
+	@Inline
+	fun ValidTaskIdMut(var self, taskId: I32) -> Bool {
+		if taskId < 0i32 || taskId as I64 >= MAX_TASKS {
+			return false
+		}
+		self.tasks[taskId as I64].active
+	}
+
+	@Inline
 	fun EnqueueReadyTail(var self, taskId: I32) {
 		let idx = taskId as I64
 		let prio = self.tasks[idx].effectivePriority as I64
@@ -401,6 +418,7 @@ def Kernel {
 		self.readyPrioMask = self.readyPrioMask | (1u32 << (prio as U32))
 	}
 
+	@Inline
 	fun EnqueueReadyHead(var self, taskId: I32) {
 		let idx = taskId as I64
 		let prio = self.tasks[idx].effectivePriority as I64
@@ -419,6 +437,7 @@ def Kernel {
 		self.readyPrioMask = self.readyPrioMask | (1u32 << (prio as U32))
 	}
 
+	@Inline
 	fun RemoveFromReady(var self, taskId: I32) {
 		let idx = taskId as I64
 		let prio = self.tasks[idx].effectivePriority as I64
@@ -441,6 +460,7 @@ def Kernel {
 		}
 	}
 
+	@Inline
 	fun PopHighestReady(var self) -> I32 {
 		let prio = LowestPriorityBit(self.readyPrioMask)
 		if prio == INVALID_ID {
@@ -454,6 +474,7 @@ def Kernel {
 		head
 	}
 
+	@Inline
 	fun CheckPreemption[I](var self, var irq: I) where I: IrqController {
 		if self.config.mode != .Preemptive {
 			return
@@ -524,7 +545,7 @@ def Kernel {
 
 	/// Suspends a ready or running task so it will not be scheduled until `ResumeTask`.
 	pub fun SuspendTask[I](var self, taskId: I32, var irq: I) -> Unit ! RtosError where I: IrqController {
-		if !self.ValidTaskId(taskId) {
+		if !self.ValidTaskIdMut(taskId) {
 			return .Err(NewRtosError(.NotFound, "rtos: task not found"))
 		}
 		let saved = irq.EnterCritical()
@@ -552,7 +573,7 @@ def Kernel {
 
 	/// Resumes a suspended task back into the ready queue.
 	pub fun ResumeTask[I](var self, taskId: I32, var irq: I) -> Unit ! RtosError where I: IrqController {
-		if !self.ValidTaskId(taskId) {
+		if !self.ValidTaskIdMut(taskId) {
 			return .Err(NewRtosError(.NotFound, "rtos: task not found"))
 		}
 		let saved = irq.EnterCritical()
@@ -574,7 +595,7 @@ def Kernel {
 		var irq: I,
 		var hook: H,
 	) -> Unit ! RtosError where I: IrqController, H: ContextHook {
-		if !self.ValidTaskId(taskId) {
+		if !self.ValidTaskIdMut(taskId) {
 			return .Err(NewRtosError(.NotFound, "rtos: task not found"))
 		}
 		let saved = irq.EnterCritical()
@@ -647,6 +668,7 @@ def Kernel {
 		next
 	}
 
+	@Inline
 	fun PickAndDispatchLocked[H](var self, prevTask: I32, var hook: H) -> I32 where H: ContextHook {
 		let next = self.PopHighestReady()
 		self.currentTask = next
@@ -822,7 +844,8 @@ def Kernel {
 		}
 	}
 
-	fun HighestMutexWaiterPriority(self, mutexId: I32) -> U8 {
+	@Inline
+	fun HighestMutexWaiterPriority(var self, mutexId: I32) -> U8 {
 		let head = self.mutexes[mutexId as I64].waitHead
 		if head == INVALID_ID {
 			return PRIORITY_LOWEST

@@ -27,7 +27,7 @@ Flat `src/` layout with `@file:NoGC` across all library files:
 
 ```toml
 [dependencies]
-rtos = { pkg = "lin-community/rtos", version = ">=0.1.0" }
+rtos = { pkg = "lin-community/rtos", version = ">=0.1.1" }
 ```
 
 ```lin
@@ -56,14 +56,14 @@ fun BootRtos() -> I32 ! rtos.RtosError {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 3 --time 150ms .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench --opt speed --samples 5 --time 200ms .` on `aarch64-macos` (`Lin 0.22.0-rc.1`):
 
-| Benchmark | Median | Mean | B/op | allocs/op |
-| :--- | ---: | ---: | ---: | ---: |
-| `BenchRtosScheduleYield` | `36.3 ns` | `36.3 ns` | `0 B` | `0` |
-| `BenchRtosPriorityInheritance` | `1.2 us` | `1.2 us` | `0 B` | `0` |
-| `BenchRtosTimerWheelAdvance` | `66.3 ns` | `66.4 ns` | `0 B` | `0` |
-| `BenchRtosRingQueueSendRecv` | `10.1 ns` | `10.1 ns` | `0 B` | `0` |
+| Benchmark | `0.1.0` Baseline | `0.1.1` Optimized | Speedup | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| `BenchRtosScheduleYield` | `37.0 ns` | **`36.2–40.6 ns`** | parity | `0 B` | `0` |
+| `BenchRtosPriorityInheritance` | `1.4 us` | **`750.4 ns`** | **1.87×** | `0 B` | `0` |
+| `BenchRtosTimerWheelAdvance` | `59.1 ns` | **`51.4 ns`** | **1.15×** | `0 B` | `0` |
+| `BenchRtosRingQueueSendRecv` | `11.0 ns` | **`11.7 ns`** | parity | `0 B` | `0` |
 
 ## Cross-Target Verification
 

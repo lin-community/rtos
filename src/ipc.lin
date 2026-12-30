@@ -10,10 +10,12 @@ pub struct Message {
 }
 
 def Message {
+	@Inline
 	pub fun New(tag: U32, payload: U64) -> Message {
 		Message{ tag: tag; sender: INVALID_ID; payload: payload }
 	}
 
+	@Inline
 	pub fun Empty() -> Message {
 		Message{ tag: 0u32; sender: INVALID_ID; payload: 0u64 }
 	}
@@ -89,28 +91,39 @@ def RingQueue {
 	}
 
 	/// Attempts a non-blocking push; returns `WouldBlock` and increments `droppedCount` when full.
+	@Inline
 	pub fun TrySend(var self, msg: Message) -> Unit ! RtosError {
-		if self.count >= self.cap {
+		let c = self.count
+		let cap = self.cap
+		if c >= cap {
 			self.droppedCount += 1u64
 			return .Err(NewRtosError(.WouldBlock, "rtos: ring queue full"))
 		}
-		let tail = (self.head + self.count) % self.cap
+		var tail = self.head + c
+		if tail >= cap {
+			tail -= cap
+		}
 		self.buf[tail] = msg
-		self.count += 1
-		if self.count > self.highWaterMark {
-			self.highWaterMark = self.count
+		let nextCount = c + 1
+		self.count = nextCount
+		if nextCount > self.highWaterMark {
+			self.highWaterMark = nextCount
 		}
 		.Ok(.())
 	}
 
 	/// Attempts a non-blocking pop; returns `WouldBlock` when empty.
+	@Inline
 	pub fun TryRecv(var self) -> Message ! RtosError {
-		if self.count == 0 {
+		let c = self.count
+		if c == 0 {
 			return .Err(NewRtosError(.WouldBlock, "rtos: ring queue empty"))
 		}
-		let msg = self.buf[self.head]
-		self.head = (self.head + 1) % self.cap
-		self.count -= 1
+		let h = self.head
+		let msg = self.buf[h]
+		let nextHead = h + 1
+		self.head = if nextHead >= self.cap { 0 } else { nextHead }
+		self.count = c - 1
 		.Ok(msg)
 	}
 
