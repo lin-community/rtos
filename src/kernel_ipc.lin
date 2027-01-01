@@ -1,0 +1,431 @@
+//! Bounded blocking IPC primitives for `Kernel`: message queues, counting semaphores,
+//! and 32-bit event flag groups.
+@file:NoGC
+
+def Kernel {
+	// -------------------------------------------------------------------------
+	// Bounded IPC: Message Queues
+	// -------------------------------------------------------------------------
+
+	/// Creates a bounded message queue with capacity `cap` (`1 <= cap <= QUEUE_CAPACITY`).
+	pub fun CreateQueue(var self, cap: I64) -> I32 ! RtosError {
+		let ring = try RingQueue.New(cap)
+		var i: I64 = 0
+		for i < MAX_QUEUES {
+			if !self.queues[i].active {
+				self.queues[i] = QueueSlot{
+					active: true
+					ring: ring
+					sendWaitHead: INVALID_ID
+					recvWaitHead: INVALID_ID
+				}
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(NewRtosError(.CapacityFull, "rtos: queue pool exhausted"))
+	}
+
+	/// Returns current message count in `queueId`, or `0` if invalid.
+	pub fun QueueLen(self, queueId: I32) -> I64 {
+		if queueId < 0i32 || queueId as I64 >= MAX_QUEUES || !self.queues[queueId as I64].active {
+			return 0
+		}
+		self.queues[queueId as I64].ring.Len()
+	}
+
+	/// Returns dropped/overflowed send count on `queueId`.
+	pub fun QueueDroppedCount(self, queueId: I32) -> U64 {
+		if queueId < 0i32 || queueId as I64 >= MAX_QUEUES || !self.queues[queueId as I64].active {
+			return 0u64
+		}
+		self.queues[queueId as I64].ring.DroppedCount()
+	}
+
+	/// Sends `msg` to `queueId`. If a receiver is already waiting, delivers directly to the
+	/// highest-priority waiting receiver; if the queue is full and `timeoutTicks > 0`, applies
+	/// backpressure by blocking the running task until space opens or timeout elapses.
+	pub fun QueueSend[I](
+		var self,
+		queueId: I32,
+		msg: Message,
+		timeoutTicks: U64,
+		nowTicks: U64,
+		var irq: I,
+	) -> WaitOutcome ! RtosError where I: IrqController {
+		if queueId < 0i32 || queueId as I64 >= MAX_QUEUES || !self.queues[queueId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: queue not found"))
+		}
+		let saved = irq.EnterCritical()
+		let qidx = queueId as I64
+		var tagged = msg
+		if tagged.sender == INVALID_ID {
+			tagged.sender = self.currentTask
+		}
+		// Fast path: wake highest-priority blocked receiver directly.
+		let recver = self.queues[qidx].recvWaitHead
+		if recver != INVALID_ID {
+			self.queues[qidx].recvWaitHead = self.RemoveWaiter(self.queues[qidx].recvWaitHead, recver)
+			let ridx = recver as I64
+			self.tasks[ridx].waitObjId = INVALID_ID
+			self.tasks[ridx].hasDeadline = false
+			self.tasks[ridx].timedOut = false
+			self.tasks[ridx].receivedMsg = tagged
+			self.tasks[ridx].hasReceivedMsg = true
+			self.EnqueueReadyTail(recver)
+			self.CheckPreemption(var irq)
+			irq.ExitCritical(saved)
+			return .Ok(.Acquired)
+		}
+		// Try enqueueing into bounded static ring.
+		match self.queues[qidx].ring.TrySend(tagged) {
+			.Ok(_) => {
+				irq.ExitCritical(saved)
+				return .Ok(.Acquired)
+			}
+			.Err(e) => {
+				if timeoutTicks == NO_WAIT {
+					irq.ExitCritical(saved)
+					return .Err(e)
+				}
+			}
+		}
+		// Backpressure: block current running sender.
+		if self.currentTask == INVALID_ID {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task to block on full queue"))
+		}
+		let caller = self.currentTask
+		let cidx = caller as I64
+		self.tasks[cidx].state = .BlockedQueueSend
+		self.tasks[cidx].waitObjId = queueId
+		self.tasks[cidx].pendingSendMsg = tagged
+		self.tasks[cidx].timedOut = false
+		if timeoutTicks == WAIT_FOREVER {
+			self.tasks[cidx].hasDeadline = false
+		} else {
+			self.tasks[cidx].hasDeadline = true
+			self.tasks[cidx].wakeTick = nowTicks + timeoutTicks
+		}
+		self.queues[qidx].sendWaitHead = self.InsertWaiterOrdered(self.queues[qidx].sendWaitHead, caller)
+		self.currentTask = INVALID_ID
+		self.needReschedule = true
+		irq.TriggerPendSv()
+		irq.ExitCritical(saved)
+		.Ok(.Blocked)
+	}
+
+	/// Receives a message from `queueId`. Wakes the highest-priority blocked sender (if any)
+	/// to maintain backpressure fairness. Blocks the running task if empty and `timeoutTicks > 0`.
+	pub fun QueueRecv[I](
+		var self,
+		queueId: I32,
+		timeoutTicks: U64,
+		nowTicks: U64,
+		var irq: I,
+	) -> QueueRecvOutcome ! RtosError where I: IrqController {
+		if queueId < 0i32 || queueId as I64 >= MAX_QUEUES || !self.queues[queueId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: queue not found"))
+		}
+		let saved = irq.EnterCritical()
+		let qidx = queueId as I64
+		match self.queues[qidx].ring.TryRecv() {
+			.Ok(msg) => {
+				// Space freed: wake highest-priority blocked sender and enqueue its pending message.
+				let sender = self.queues[qidx].sendWaitHead
+				if sender != INVALID_ID {
+					self.queues[qidx].sendWaitHead = self.RemoveWaiter(self.queues[qidx].sendWaitHead, sender)
+					let sidx = sender as I64
+					_ = self.queues[qidx].ring.TrySend(self.tasks[sidx].pendingSendMsg)
+					self.tasks[sidx].waitObjId = INVALID_ID
+					self.tasks[sidx].hasDeadline = false
+					self.tasks[sidx].timedOut = false
+					self.EnqueueReadyTail(sender)
+					self.CheckPreemption(var irq)
+				}
+				irq.ExitCritical(saved)
+				return .Ok(.Received(msg))
+			}
+			.Err(e) => {
+				if timeoutTicks == NO_WAIT {
+					irq.ExitCritical(saved)
+					return .Err(e)
+				}
+			}
+		}
+		if self.currentTask == INVALID_ID {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task to block on empty queue"))
+		}
+		let caller = self.currentTask
+		let cidx = caller as I64
+		self.tasks[cidx].state = .BlockedQueueRecv
+		self.tasks[cidx].waitObjId = queueId
+		self.tasks[cidx].timedOut = false
+		self.tasks[cidx].hasReceivedMsg = false
+		if timeoutTicks == WAIT_FOREVER {
+			self.tasks[cidx].hasDeadline = false
+		} else {
+			self.tasks[cidx].hasDeadline = true
+			self.tasks[cidx].wakeTick = nowTicks + timeoutTicks
+		}
+		self.queues[qidx].recvWaitHead = self.InsertWaiterOrdered(self.queues[qidx].recvWaitHead, caller)
+		self.currentTask = INVALID_ID
+		self.needReschedule = true
+		irq.TriggerPendSv()
+		irq.ExitCritical(saved)
+		.Ok(.Blocked)
+	}
+
+	// -------------------------------------------------------------------------
+	// Bounded IPC: Counting Semaphores
+	// -------------------------------------------------------------------------
+
+	/// Creates a counting semaphore with `initialCount` in `[0, maxCount]` (`maxCount >= 1`).
+	pub fun CreateSem(var self, initialCount: I32, maxCount: I32) -> I32 ! RtosError {
+		if maxCount <= 0i32 || initialCount < 0i32 || initialCount > maxCount {
+			return .Err(NewRtosError(.InvalidInput, "rtos: invalid semaphore bounds"))
+		}
+		var i: I64 = 0
+		for i < MAX_SEMAPHORES {
+			if !self.sems[i].active {
+				self.sems[i] = SemSlot{
+					active: true
+					count: initialCount
+					maxCount: maxCount
+					waitHead: INVALID_ID
+				}
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(NewRtosError(.CapacityFull, "rtos: semaphore pool exhausted"))
+	}
+
+	/// Returns current count of semaphore `semId`, or `-1` if invalid.
+	pub fun SemCount(self, semId: I32) -> I32 {
+		if semId < 0i32 || semId as I64 >= MAX_SEMAPHORES || !self.sems[semId as I64].active {
+			return INVALID_ID
+		}
+		self.sems[semId as I64].count
+	}
+
+	/// Takes one token from `semId`, blocking the running task if `count == 0` and `timeoutTicks > 0`.
+	pub fun SemTake[I](
+		var self,
+		semId: I32,
+		timeoutTicks: U64,
+		nowTicks: U64,
+		var irq: I,
+	) -> WaitOutcome ! RtosError where I: IrqController {
+		if semId < 0i32 || semId as I64 >= MAX_SEMAPHORES || !self.sems[semId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: semaphore not found"))
+		}
+		let saved = irq.EnterCritical()
+		let sidx = semId as I64
+		if self.sems[sidx].count > 0i32 {
+			self.sems[sidx].count -= 1i32
+			irq.ExitCritical(saved)
+			return .Ok(.Acquired)
+		}
+		if timeoutTicks == NO_WAIT {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.WouldBlock, "rtos: semaphore empty"))
+		}
+		if self.currentTask == INVALID_ID {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task for SemTake"))
+		}
+		let caller = self.currentTask
+		let cidx = caller as I64
+		self.tasks[cidx].state = .BlockedSem
+		self.tasks[cidx].waitObjId = semId
+		self.tasks[cidx].timedOut = false
+		if timeoutTicks == WAIT_FOREVER {
+			self.tasks[cidx].hasDeadline = false
+		} else {
+			self.tasks[cidx].hasDeadline = true
+			self.tasks[cidx].wakeTick = nowTicks + timeoutTicks
+		}
+		self.sems[sidx].waitHead = self.InsertWaiterOrdered(self.sems[sidx].waitHead, caller)
+		self.currentTask = INVALID_ID
+		self.needReschedule = true
+		irq.TriggerPendSv()
+		irq.ExitCritical(saved)
+		.Ok(.Blocked)
+	}
+
+	/// Gives one token to `semId`, waking the highest-priority waiter or incrementing the count
+	/// (returning `Overflow` if `count == maxCount`).
+	pub fun SemGive[I](var self, semId: I32, var irq: I) -> Unit ! RtosError where I: IrqController {
+		if semId < 0i32 || semId as I64 >= MAX_SEMAPHORES || !self.sems[semId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: semaphore not found"))
+		}
+		let saved = irq.EnterCritical()
+		let sidx = semId as I64
+		let waiter = self.sems[sidx].waitHead
+		if waiter != INVALID_ID {
+			self.sems[sidx].waitHead = self.RemoveWaiter(self.sems[sidx].waitHead, waiter)
+			let widx = waiter as I64
+			self.tasks[widx].waitObjId = INVALID_ID
+			self.tasks[widx].hasDeadline = false
+			self.tasks[widx].timedOut = false
+			self.EnqueueReadyTail(waiter)
+			self.CheckPreemption(var irq)
+			irq.ExitCritical(saved)
+			return .Ok(.())
+		}
+		if self.sems[sidx].count >= self.sems[sidx].maxCount {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.Overflow, "rtos: semaphore maxCount exceeded"))
+		}
+		self.sems[sidx].count += 1i32
+		irq.ExitCritical(saved)
+		.Ok(.())
+	}
+
+	// -------------------------------------------------------------------------
+	// Bounded IPC: 32-bit Event Flags
+	// -------------------------------------------------------------------------
+
+	/// Creates a 32-bit event flag group initialized to `0`.
+	pub fun CreateEventGroup(var self) -> I32 ! RtosError {
+		var i: I64 = 0
+		for i < MAX_EVENT_GROUPS {
+			if !self.events[i].active {
+				self.events[i] = EventGroupSlot{ active: true; bits: 0u32; waitHead: INVALID_ID }
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(NewRtosError(.CapacityFull, "rtos: event group pool exhausted"))
+	}
+
+	/// Returns the current 32-bit flag mask of `groupId`.
+	pub fun EventBits(self, groupId: I32) -> U32 {
+		if groupId < 0i32 || groupId as I64 >= MAX_EVENT_GROUPS || !self.events[groupId as I64].active {
+			return 0u32
+		}
+		self.events[groupId as I64].bits
+	}
+
+	/// Clears `mask` bits in event group `groupId`.
+	pub fun EventClear[I](var self, groupId: I32, mask: U32, var irq: I) -> Unit ! RtosError where I: IrqController {
+		if groupId < 0i32 || groupId as I64 >= MAX_EVENT_GROUPS || !self.events[groupId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: event group not found"))
+		}
+		let saved = irq.EnterCritical()
+		self.events[groupId as I64].bits = self.events[groupId as I64].bits & ~mask
+		irq.ExitCritical(saved)
+		.Ok(.())
+	}
+
+	/// Sets `mask` bits in `groupId` and wakes every waiter whose bit condition is satisfied.
+	pub fun EventSet[I](var self, groupId: I32, mask: U32, var irq: I) -> I32 ! RtosError where I: IrqController {
+		if groupId < 0i32 || groupId as I64 >= MAX_EVENT_GROUPS || !self.events[groupId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: event group not found"))
+		}
+		let saved = irq.EnterCritical()
+		let eidx = groupId as I64
+		self.events[eidx].bits = self.events[eidx].bits | mask
+		var bitsToClear: U32 = 0u32
+		var woken: I32 = 0i32
+		var cur = self.events[eidx].waitHead
+		var guardCount: I64 = 0
+		for cur != INVALID_ID && guardCount < MAX_TASKS {
+			let next = self.tasks[cur as I64].nextWait
+			let wBits = self.tasks[cur as I64].waitBits
+			let matched = self.events[eidx].bits & wBits
+			let ok = if self.tasks[cur as I64].waitAll {
+				matched == wBits
+			} else {
+				matched != 0u32
+			}
+			if ok {
+				self.events[eidx].waitHead = self.RemoveWaiter(self.events[eidx].waitHead, cur)
+				self.tasks[cur as I64].waitObjId = INVALID_ID
+				self.tasks[cur as I64].hasDeadline = false
+				self.tasks[cur as I64].timedOut = false
+				self.tasks[cur as I64].matchedEvents = matched
+				if self.tasks[cur as I64].waitClearOnExit {
+					bitsToClear = bitsToClear | matched
+				}
+				self.EnqueueReadyTail(cur)
+				woken += 1i32
+			}
+			cur = next
+			guardCount += 1
+		}
+		if bitsToClear != 0u32 {
+			self.events[eidx].bits = self.events[eidx].bits & ~bitsToClear
+		}
+		if woken > 0i32 {
+			self.CheckPreemption(var irq)
+		}
+		irq.ExitCritical(saved)
+		.Ok(woken)
+	}
+
+	/// Waits for `mask` bits (either any bit or all bits when `waitAll == true`) in `groupId`.
+	pub fun EventWait[I](
+		var self,
+		groupId: I32,
+		mask: U32,
+		waitAll: Bool,
+		clearOnExit: Bool,
+		timeoutTicks: U64,
+		nowTicks: U64,
+		var irq: I,
+	) -> EventWaitOutcome ! RtosError where I: IrqController {
+		if groupId < 0i32 || groupId as I64 >= MAX_EVENT_GROUPS || !self.events[groupId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: event group not found"))
+		}
+		if mask == 0u32 {
+			return .Err(NewRtosError(.InvalidInput, "rtos: event wait mask must be non-zero"))
+		}
+		let saved = irq.EnterCritical()
+		let eidx = groupId as I64
+		let matched = self.events[eidx].bits & mask
+		let ok = if waitAll {
+			matched == mask
+		} else {
+			matched != 0u32
+		}
+		if ok {
+			if clearOnExit {
+				self.events[eidx].bits = self.events[eidx].bits & ~matched
+			}
+			irq.ExitCritical(saved)
+			return .Ok(.Matched(matched))
+		}
+		if timeoutTicks == NO_WAIT {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.WouldBlock, "rtos: event bits not set"))
+		}
+		if self.currentTask == INVALID_ID {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task for EventWait"))
+		}
+		let caller = self.currentTask
+		let cidx = caller as I64
+		self.tasks[cidx].state = .BlockedEvent
+		self.tasks[cidx].waitObjId = groupId
+		self.tasks[cidx].waitBits = mask
+		self.tasks[cidx].waitAll = waitAll
+		self.tasks[cidx].waitClearOnExit = clearOnExit
+		self.tasks[cidx].matchedEvents = 0u32
+		self.tasks[cidx].timedOut = false
+		if timeoutTicks == WAIT_FOREVER {
+			self.tasks[cidx].hasDeadline = false
+		} else {
+			self.tasks[cidx].hasDeadline = true
+			self.tasks[cidx].wakeTick = nowTicks + timeoutTicks
+		}
+		self.events[eidx].waitHead = self.InsertWaiterOrdered(self.events[eidx].waitHead, caller)
+		self.currentTask = INVALID_ID
+		self.needReschedule = true
+		irq.TriggerPendSv()
+		irq.ExitCritical(saved)
+		.Ok(.Blocked)
+	}
+}

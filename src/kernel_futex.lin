@@ -1,0 +1,286 @@
+//! Zero-GC deterministic futex wait/wake primitives aligned to
+//! `lin_pal_futex_wait` / `lin_pal_futex_wake` semantics.
+//!
+//! Semantics alignment with Lin PAL threading hooks:
+//! - `addr == 0`: rejected with `RtosErrorKind.InvalidInput`.
+//! - `FutexWait` / `FutexWaitAtomic`: atomically compares the 64-bit word at `addr`
+//!   against `expected` inside an IRQ critical section:
+//!   - If `current != expected`, returns `.Ok(.ValueMismatch)` without blocking.
+//!   - If `timeoutTicks == 0` (`FUTEX_NO_WAIT`), polls without blocking and returns `.Ok(.TimedOut)`.
+//!   - If `timeoutTicks < 0` (`FUTEX_WAIT_FOREVER`), blocks indefinitely until `FutexWake`.
+//!   - If `timeoutTicks > 0`, blocks with wraparound-safe deadline `nowTicks + timeoutTicks`.
+//! - `FutexWake(addr, count)`: wakes up to `count` highest-priority waiters (FIFO within
+//!   equal priority) waiting on `addr`. `count <= 0` (`FUTEX_WAKE_ALL`) wakes all waiters.
+@file:NoGC
+
+/// Timeout sentinel indicating an infinite futex wait (matches `timeout_ns < 0`).
+pub const FUTEX_WAIT_FOREVER: I64 = -1
+
+/// Timeout sentinel indicating a non-blocking futex poll (matches `timeout_ns == 0`).
+pub const FUTEX_NO_WAIT: I64 = 0
+
+/// Wake count sentinel indicating all waiters on an address should be woken (`count <= 0`).
+pub const FUTEX_WAKE_ALL: I32 = 0i32
+
+/// Outcome of a `FutexWait` or `FutexWaitAtomic` call.
+pub enum FutexWaitOutcome {
+	ValueMismatch
+	Blocked
+	TimedOut
+}
+
+def FutexWaitOutcome: Eq, ToString {
+	pub fun Eq(self, other: FutexWaitOutcome) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.ValueMismatch => 0u8
+			.Blocked => 1u8
+			.TimedOut => 2u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.ValueMismatch => "value_mismatch"
+			.Blocked => "blocked"
+			.TimedOut => "timed_out"
+		}
+	}
+}
+
+/// Zero-GC DIP contract allowing `Kernel.FutexWaitAtomic` to load the 64-bit futex word
+/// strictly inside the IRQ critical section to prevent lost-wakeup races.
+pub trait FutexWordReader {
+	/// Atomically loads the current `I64` word associated with futex address `addr`.
+	pub fun LoadFutexWord(self, addr: U64) -> I64
+}
+
+struct FutexWaiterSlot {
+	active: Bool
+	addr: U64
+	seq: U64
+}
+
+def FutexWaiterSlot {
+	fun Empty() -> FutexWaiterSlot {
+		FutexWaiterSlot{ active: false; addr: 0u64; seq: 0u64 }
+	}
+}
+
+struct FutexTable {
+	slots: Array[FutexWaiterSlot, 32]
+	waiterCount: I32
+	nextSeq: U64
+}
+
+def FutexTable {
+	fun New() -> FutexTable {
+		FutexTable{ slots: Array.Zero(); waiterCount: 0i32; nextSeq: 1u64 }
+	}
+
+	@Inline
+	fun Enqueue(var self, taskId: I32, addr: U64) {
+		let idx = taskId as I64
+		if !self.slots[idx].active {
+			self.waiterCount += 1i32
+		}
+		self.slots[idx] = FutexWaiterSlot{ active: true; addr: addr; seq: self.nextSeq }
+		self.nextSeq += 1u64
+	}
+
+	@Inline
+	fun Remove(var self, taskId: I32) -> Bool {
+		if taskId < 0i32 || taskId as I64 >= MAX_TASKS {
+			return false
+		}
+		let idx = taskId as I64
+		if !self.slots[idx].active {
+			return false
+		}
+		self.slots[idx] = FutexWaiterSlot.Empty()
+		self.waiterCount -= 1i32
+		true
+	}
+
+	@Inline
+	fun IsWaiting(self, taskId: I32) -> Bool {
+		if taskId < 0i32 || taskId as I64 >= MAX_TASKS {
+			return false
+		}
+		self.slots[taskId as I64].active
+	}
+
+	fun WaiterCount(self, addr: U64) -> I32 {
+		if addr == 0u64 || self.waiterCount == 0i32 {
+			return 0i32
+		}
+		var n: I32 = 0i32
+		var i: I64 = 0
+		for i < MAX_TASKS {
+			if self.slots[i].active && self.slots[i].addr == addr {
+				n += 1i32
+			}
+			i += 1
+		}
+		n
+	}
+}
+
+def Kernel {
+	// -------------------------------------------------------------------------
+	// Zero-GC Deterministic Futex Wait / Wake
+	// -------------------------------------------------------------------------
+
+	/// Internal helper executing the futex comparison and enqueue inside an already-held
+	/// IRQ critical section.
+	fun FutexWaitLocked[I](
+		var self,
+		addr: U64,
+		currentVal: I64,
+		expected: I64,
+		timeoutTicks: I64,
+		nowTicks: U64,
+		var irq: I,
+	) -> FutexWaitOutcome ! RtosError where I: IrqController {
+		if currentVal != expected {
+			return .Ok(.ValueMismatch)
+		}
+		if timeoutTicks == FUTEX_NO_WAIT {
+			return .Ok(.TimedOut)
+		}
+		if self.currentTask == INVALID_ID {
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task for FutexWait"))
+		}
+		let caller = self.currentTask
+		let cidx = caller as I64
+		self.tasks[cidx].state = .BlockedSleep
+		self.tasks[cidx].waitObjId = INVALID_ID
+		self.tasks[cidx].timedOut = false
+		if timeoutTicks < 0 {
+			self.tasks[cidx].hasDeadline = false
+		} else {
+			self.tasks[cidx].hasDeadline = true
+			self.tasks[cidx].wakeTick = nowTicks + timeoutTicks as U64
+		}
+		self.futexes.Enqueue(caller, addr)
+		self.currentTask = INVALID_ID
+		self.needReschedule = true
+		irq.TriggerPendSv()
+		.Ok(.Blocked)
+	}
+
+	/// Compares `currentVal == expected` for futex address `addr` and blocks the running task
+	/// until woken by `FutexWake` or `timeoutTicks` elapse.
+	///
+	/// - `timeoutTicks < 0`: wait indefinitely (`FUTEX_WAIT_FOREVER`).
+	/// - `timeoutTicks == 0`: poll without blocking (`FUTEX_NO_WAIT`), returning `.TimedOut` if equal.
+	/// - `timeoutTicks > 0`: block with wraparound-safe deadline `nowTicks + timeoutTicks`.
+	pub fun FutexWait[I](
+		var self,
+		addr: U64,
+		currentVal: I64,
+		expected: I64,
+		timeoutTicks: I64,
+		nowTicks: U64,
+		var irq: I,
+	) -> FutexWaitOutcome ! RtosError where I: IrqController {
+		if addr == 0u64 {
+			return .Err(NewRtosError(.InvalidInput, "rtos: futex address must be non-zero"))
+		}
+		let saved = irq.EnterCritical()
+		let res = self.FutexWaitLocked(addr, currentVal, expected, timeoutTicks, nowTicks, var irq)
+		irq.ExitCritical(saved)
+		res
+	}
+
+	/// Enters the IRQ critical section, atomically loads `*addr` through `reader`, compares
+	/// against `expected`, and blocks the running task if equal (zero lost-wakeup window).
+	pub fun FutexWaitAtomic[R, I](
+		var self,
+		addr: U64,
+		expected: I64,
+		timeoutTicks: I64,
+		nowTicks: U64,
+		reader: R,
+		var irq: I,
+	) -> FutexWaitOutcome ! RtosError where R: FutexWordReader, I: IrqController {
+		if addr == 0u64 {
+			return .Err(NewRtosError(.InvalidInput, "rtos: futex address must be non-zero"))
+		}
+		let saved = irq.EnterCritical()
+		let currentVal = reader.LoadFutexWord(addr)
+		let res = self.FutexWaitLocked(addr, currentVal, expected, timeoutTicks, nowTicks, var irq)
+		irq.ExitCritical(saved)
+		res
+	}
+
+	/// Wakes up to `count` tasks waiting on futex address `addr` in strict priority order
+	/// (highest effective priority first, FIFO within equal priority).
+	/// Passing `count <= 0` (`FUTEX_WAKE_ALL`) wakes every waiter on `addr`.
+	/// Returns the number of woken tasks (`>= 0`).
+	pub fun FutexWake[I](var self, addr: U64, count: I32, var irq: I) -> I32 ! RtosError where I: IrqController {
+		if addr == 0u64 {
+			return .Err(NewRtosError(.InvalidInput, "rtos: futex address must be non-zero"))
+		}
+		let saved = irq.EnterCritical()
+		if self.futexes.waiterCount == 0i32 {
+			irq.ExitCritical(saved)
+			return .Ok(0i32)
+		}
+		let wakeAll = count <= 0i32
+		var woken: I32 = 0i32
+		for wakeAll || woken < count {
+			var bestIdx: I64 = -1
+			var bestPrio: U8 = PRIORITY_LOWEST
+			var bestSeq: U64 = 0u64
+			var i: I64 = 0
+			for i < MAX_TASKS {
+				if self.futexes.slots[i].active && self.futexes.slots[i].addr == addr {
+					let p = self.tasks[i].effectivePriority
+					let s = self.futexes.slots[i].seq
+					if bestIdx < 0 || p < bestPrio || (p == bestPrio && s < bestSeq) {
+						bestIdx = i
+						bestPrio = p
+						bestSeq = s
+					}
+				}
+				i += 1
+			}
+			if bestIdx < 0 {
+				break
+			}
+			_ = self.futexes.Remove(bestIdx as I32)
+			self.tasks[bestIdx].waitObjId = INVALID_ID
+			self.tasks[bestIdx].hasDeadline = false
+			self.tasks[bestIdx].timedOut = false
+			self.EnqueueReadyTail(bestIdx as I32)
+			woken += 1i32
+		}
+		if woken > 0i32 {
+			self.CheckPreemption(var irq)
+		}
+		irq.ExitCritical(saved)
+		.Ok(woken)
+	}
+
+	/// Returns the number of tasks currently blocked waiting on futex address `addr`.
+	pub fun FutexWaiterCount(self, addr: U64) -> I32 {
+		self.futexes.WaiterCount(addr)
+	}
+
+	/// Returns the total number of tasks currently blocked across all futex addresses.
+	pub fun FutexTotalWaiters(self) -> I32 {
+		self.futexes.waiterCount
+	}
+
+	/// Returns true when `taskId` is currently blocked inside a `FutexWait` call.
+	pub fun IsTaskBlockedOnFutex(self, taskId: I32) -> Bool {
+		if !self.ValidTaskId(taskId) {
+			return false
+		}
+		self.futexes.IsWaiting(taskId)
+	}
+}

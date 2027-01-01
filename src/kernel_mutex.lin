@@ -1,0 +1,264 @@
+//! Transitive Priority Inheritance Protocol (PIP) mutexes for `Kernel`.
+@file:NoGC
+
+def Kernel {
+	// -------------------------------------------------------------------------
+	// Priority Inheritance Protocol (PIP) Mutexes
+	// -------------------------------------------------------------------------
+
+	/// Allocates a new priority-inheritance mutex from the static pool.
+	pub fun CreateMutex(var self) -> I32 ! RtosError {
+		var i: I64 = 0
+		for i < MAX_MUTEXES {
+			if !self.mutexes[i].active {
+				var slot = MutexSlot.Empty()
+				slot.active = true
+				self.mutexes[i] = slot
+				return .Ok(i as I32)
+			}
+			i += 1
+		}
+		.Err(NewRtosError(.CapacityFull, "rtos: mutex pool exhausted"))
+	}
+
+	/// Returns the owning task ID of `mutexId`, or `INVALID_ID` if unlocked/invalid.
+	pub fun MutexOwner(self, mutexId: I32) -> I32 {
+		if mutexId < 0i32 || mutexId as I64 >= MAX_MUTEXES {
+			return INVALID_ID
+		}
+		if !self.mutexes[mutexId as I64].active {
+			return INVALID_ID
+		}
+		self.mutexes[mutexId as I64].owner
+	}
+
+	/// Returns total priority-inheritance boost operations triggered on `mutexId`.
+	pub fun MutexInheritCount(self, mutexId: I32) -> U64 {
+		if mutexId < 0i32 || mutexId as I64 >= MAX_MUTEXES {
+			return 0u64
+		}
+		self.mutexes[mutexId as I64].inheritCount
+	}
+
+	fun SetEffectivePriority(var self, taskId: I32, newPrio: U8) {
+		let idx = taskId as I64
+		if self.tasks[idx].effectivePriority == newPrio {
+			return
+		}
+		if self.tasks[idx].state == .Ready {
+			self.RemoveFromReady(taskId)
+			self.tasks[idx].effectivePriority = newPrio
+			self.EnqueueReadyTail(taskId)
+		} else {
+			self.tasks[idx].effectivePriority = newPrio
+			// Re-order inside its wait queue if currently blocked on a priority-ordered object.
+			let objId = self.tasks[idx].waitObjId
+			if self.tasks[idx].state == .BlockedMutex && objId >= 0i32 && objId as I64 < MAX_MUTEXES {
+				let midx = objId as I64
+				self.mutexes[midx].waitHead = self.RemoveWaiter(self.mutexes[midx].waitHead, taskId)
+				self.mutexes[midx].waitHead = self.InsertWaiterOrdered(self.mutexes[midx].waitHead, taskId)
+			}
+		}
+	}
+
+	@Inline
+	fun HighestMutexWaiterPriority(var self, mutexId: I32) -> U8 {
+		let head = self.mutexes[mutexId as I64].waitHead
+		if head == INVALID_ID {
+			return PRIORITY_LOWEST
+		}
+		// Wait list is priority-ordered (lowest numeric value = highest priority at head).
+		var best = self.tasks[head as I64].effectivePriority
+		var cur = self.tasks[head as I64].nextWait
+		for cur != INVALID_ID {
+			let p = self.tasks[cur as I64].effectivePriority
+			if p < best {
+				best = p
+			}
+			cur = self.tasks[cur as I64].nextWait
+		}
+		best
+	}
+
+	fun PropagatePriorityInheritance(var self, startMutexId: I32, boostedPrio: U8) {
+		var curMutex = startMutexId
+		var depth: I64 = 0
+		for curMutex != INVALID_ID && depth < MAX_MUTEXES {
+			let midx = curMutex as I64
+			let owner = self.mutexes[midx].owner
+			if owner == INVALID_ID {
+				break
+			}
+			if boostedPrio < self.tasks[owner as I64].effectivePriority {
+				self.SetEffectivePriority(owner, boostedPrio)
+				self.mutexes[midx].inheritCount += 1u64
+			}
+			if self.tasks[owner as I64].state == .BlockedMutex {
+				curMutex = self.tasks[owner as I64].waitObjId
+			} else {
+				break
+			}
+			depth += 1
+		}
+	}
+
+	fun RecomputeEffectivePriority(var self, taskId: I32) {
+		let idx = taskId as I64
+		var best = self.tasks[idx].basePriority
+		var curM = self.tasks[idx].ownedMutexHead
+		var guardCount: I64 = 0
+		for curM != INVALID_ID && guardCount < MAX_MUTEXES {
+			if self.mutexes[curM as I64].waitHead != INVALID_ID {
+				let wp = self.HighestMutexWaiterPriority(curM)
+				if wp < best {
+					best = wp
+				}
+			}
+			curM = self.mutexes[curM as I64].nextOwned
+			guardCount += 1
+		}
+		self.SetEffectivePriority(taskId, best)
+	}
+
+	fun LinkOwnedMutex(var self, taskId: I32, mutexId: I32) {
+		let tidx = taskId as I64
+		let midx = mutexId as I64
+		self.mutexes[midx].owner = taskId
+		self.mutexes[midx].nextOwned = self.tasks[tidx].ownedMutexHead
+		self.tasks[tidx].ownedMutexHead = mutexId
+	}
+
+	fun UnlinkOwnedMutex(var self, taskId: I32, mutexId: I32) {
+		let tidx = taskId as I64
+		var cur = self.tasks[tidx].ownedMutexHead
+		var prev = INVALID_ID
+		var guardCount: I64 = 0
+		for cur != INVALID_ID && guardCount < MAX_MUTEXES {
+			if cur == mutexId {
+				let next = self.mutexes[cur as I64].nextOwned
+				if prev == INVALID_ID {
+					self.tasks[tidx].ownedMutexHead = next
+				} else {
+					self.mutexes[prev as I64].nextOwned = next
+				}
+				self.mutexes[cur as I64].nextOwned = INVALID_ID
+				self.mutexes[cur as I64].owner = INVALID_ID
+				return
+			}
+			prev = cur
+			cur = self.mutexes[cur as I64].nextOwned
+			guardCount += 1
+		}
+	}
+
+	fun ReleaseMutexInternal(var self, mutexId: I32, ownerId: I32) {
+		self.UnlinkOwnedMutex(ownerId, mutexId)
+		self.RecomputeEffectivePriority(ownerId)
+		let midx = mutexId as I64
+		let waiter = self.mutexes[midx].waitHead
+		if waiter != INVALID_ID {
+			self.mutexes[midx].waitHead = self.RemoveWaiter(self.mutexes[midx].waitHead, waiter)
+			let widx = waiter as I64
+			self.tasks[widx].waitObjId = INVALID_ID
+			self.tasks[widx].hasDeadline = false
+			self.tasks[widx].timedOut = false
+			self.LinkOwnedMutex(waiter, mutexId)
+			// If other higher-or-equal waiters remain on this mutex, inherit their priority.
+			self.RecomputeEffectivePriority(waiter)
+			self.EnqueueReadyTail(waiter)
+		}
+	}
+
+	/// Locks `mutexId` on behalf of the currently running task.
+	/// If held by a lower-priority task, immediately applies transitive Priority Inheritance
+	/// to the owner chain to prevent unbounded priority inversion.
+	pub fun MutexLock[I](
+		var self,
+		mutexId: I32,
+		timeoutTicks: U64,
+		nowTicks: U64,
+		var irq: I,
+	) -> WaitOutcome ! RtosError where I: IrqController {
+		if mutexId < 0i32 || mutexId as I64 >= MAX_MUTEXES || !self.mutexes[mutexId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: mutex not found"))
+		}
+		if self.currentTask == INVALID_ID {
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task for MutexLock"))
+		}
+		let saved = irq.EnterCritical()
+		let caller = self.currentTask
+		let midx = mutexId as I64
+		if self.mutexes[midx].owner == INVALID_ID {
+			self.LinkOwnedMutex(caller, mutexId)
+			irq.ExitCritical(saved)
+			return .Ok(.Acquired)
+		}
+		if self.mutexes[midx].owner == caller {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.Deadlock, "rtos: recursive mutex self-deadlock"))
+		}
+		if timeoutTicks == NO_WAIT {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.WouldBlock, "rtos: mutex already locked"))
+		}
+		// Detect circular wait deadlock along mutex ownership chain.
+		var probe = self.mutexes[midx].owner
+		var hops: I64 = 0
+		for probe != INVALID_ID && hops < MAX_MUTEXES {
+			if probe == caller {
+				irq.ExitCritical(saved)
+				return .Err(NewRtosError(.Deadlock, "rtos: mutex circular deadlock detected"))
+			}
+			if self.tasks[probe as I64].state == .BlockedMutex {
+				let nextM = self.tasks[probe as I64].waitObjId
+				if nextM >= 0i32 && nextM as I64 < MAX_MUTEXES {
+					probe = self.mutexes[nextM as I64].owner
+				} else {
+					break
+				}
+			} else {
+				break
+			}
+			hops += 1
+		}
+		// Block caller on mutex and propagate priority inheritance to owner chain.
+		let cidx = caller as I64
+		self.tasks[cidx].state = .BlockedMutex
+		self.tasks[cidx].waitObjId = mutexId
+		self.tasks[cidx].timedOut = false
+		if timeoutTicks == WAIT_FOREVER {
+			self.tasks[cidx].hasDeadline = false
+		} else {
+			self.tasks[cidx].hasDeadline = true
+			self.tasks[cidx].wakeTick = nowTicks + timeoutTicks
+		}
+		self.mutexes[midx].waitHead = self.InsertWaiterOrdered(self.mutexes[midx].waitHead, caller)
+		self.currentTask = INVALID_ID
+		self.PropagatePriorityInheritance(mutexId, self.tasks[cidx].effectivePriority)
+		self.needReschedule = true
+		irq.TriggerPendSv()
+		irq.ExitCritical(saved)
+		.Ok(.Blocked)
+	}
+
+	/// Unlocks `mutexId` owned by the currently running task, restoring its effective priority
+	/// and transferring ownership to the highest-priority waiting task if present.
+	pub fun MutexUnlock[I](var self, mutexId: I32, var irq: I) -> Unit ! RtosError where I: IrqController {
+		if mutexId < 0i32 || mutexId as I64 >= MAX_MUTEXES || !self.mutexes[mutexId as I64].active {
+			return .Err(NewRtosError(.NotFound, "rtos: mutex not found"))
+		}
+		if self.currentTask == INVALID_ID {
+			return .Err(NewRtosError(.InvalidState, "rtos: no running task for MutexUnlock"))
+		}
+		let saved = irq.EnterCritical()
+		let caller = self.currentTask
+		if self.mutexes[mutexId as I64].owner != caller {
+			irq.ExitCritical(saved)
+			return .Err(NewRtosError(.NotOwner, "rtos: caller does not own mutex"))
+		}
+		self.ReleaseMutexInternal(mutexId, caller)
+		self.CheckPreemption(var irq)
+		irq.ExitCritical(saved)
+		.Ok(.())
+	}
+}

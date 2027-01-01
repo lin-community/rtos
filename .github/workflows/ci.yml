@@ -152,9 +152,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import pathlib, sys
-          ALLOWLIST = {
-              "src/kernel.lin": 1692,
-          }
+          ALLOWLIST = {}
           bad = []
           for p in sorted(pathlib.Path(".").rglob("*.lin")):
               parts = p.relative_to(".").parts

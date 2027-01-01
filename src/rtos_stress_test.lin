@@ -1,0 +1,426 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct MockFutexBank {
+	addrs: Array[U64, 4]
+	vals: Array[I64, 4]
+}
+
+def MockFutexBank {
+	fun New(a0: U64, v0: I64, a1: U64, v1: I64) -> MockFutexBank {
+		var addrs: Array[U64, 4] = Array.Zero()
+		var vals: Array[I64, 4] = Array.Zero()
+		addrs[0] = a0
+		vals[0] = v0
+		addrs[1] = a1
+		vals[1] = v1
+		MockFutexBank{ addrs: addrs; vals: vals }
+	}
+
+	fun Set(var self, addr: U64, val: I64) {
+		var i: I64 = 0
+		for i < 4 {
+			if self.addrs[i] == addr {
+				self.vals[i] = val
+				return
+			}
+			i += 1
+		}
+	}
+}
+
+def MockFutexBank: FutexWordReader {
+	pub fun LoadFutexWord(self, addr: U64) -> I64 {
+		var i: I64 = 0
+		for i < 4 {
+			if self.addrs[i] == addr {
+				return self.vals[i]
+			}
+			i += 1
+		}
+		0
+	}
+}
+
+@Test
+fun TestFutexValidationMismatchAndPollSemantics(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(5u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	let bank = MockFutexBank.New(0x1000u64, 42, 0x2000u64, 7)
+
+	let t1 = ExpectOk(k.SpawnTask(5u8, 5u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), t1)
+
+	// Null futex address rejected with InvalidInput.
+	match k.FutexWait(0u64, 0, 0, FUTEX_WAIT_FOREVER, 0u64, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.InvalidInput)
+		.Ok(_) => panic "expected InvalidInput for addr == 0"
+	}
+	match k.FutexWaitAtomic(0u64, 0, FUTEX_WAIT_FOREVER, 0u64, bank, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.InvalidInput)
+		.Ok(_) => panic "expected InvalidInput for atomic addr == 0"
+	}
+	match k.FutexWake(0u64, 1i32, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.InvalidInput)
+		.Ok(_) => panic "expected InvalidInput for wake addr == 0"
+	}
+	// Blocking with no running task returns InvalidState.
+	var kIdle = Kernel.New(KernelConfig.Preemptive(5u32))
+	match kIdle.FutexWait(0x1000u64, 42, 42, FUTEX_WAIT_FOREVER, 0u64, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.InvalidState)
+		.Ok(_) => panic "expected InvalidState when no task is running"
+	}
+
+	// Value mismatch returns immediately without blocking.
+	t.Equal(ExpectOk(k.FutexWait(0x1000u64, 42, 99, FUTEX_WAIT_FOREVER, 0u64, var irq)), FutexWaitOutcome.ValueMismatch)
+	t.Equal(
+		ExpectOk(k.FutexWaitAtomic(0x1000u64, 99, FUTEX_WAIT_FOREVER, 0u64, bank, var irq)),
+		FutexWaitOutcome.ValueMismatch,
+	)
+	t.Equal(k.CurrentTask(), t1)
+	t.Equal(k.FutexTotalWaiters(), 0i32)
+
+	// Non-blocking poll (timeoutTicks == 0) returns TimedOut without blocking when value matches.
+	t.Equal(ExpectOk(k.FutexWait(0x1000u64, 42, 42, FUTEX_NO_WAIT, 0u64, var irq)), FutexWaitOutcome.TimedOut)
+	t.Equal(ExpectOk(k.FutexWaitAtomic(0x1000u64, 42, FUTEX_NO_WAIT, 0u64, bank, var irq)), FutexWaitOutcome.TimedOut)
+	t.Equal(k.CurrentTask(), t1)
+	t.Equal(k.FutexWaiterCount(0x1000u64), 0i32)
+	t.Equal(FutexWaitOutcome.ValueMismatch.ToString(), "value_mismatch")
+	t.Equal(FutexWaitOutcome.Blocked.ToString(), "blocked")
+	t.Equal(FutexWaitOutcome.TimedOut.ToString(), "timed_out")
+	t.Equal(irq.nestingDepth, 0u32)
+}
+
+@Test
+fun TestFutexPriorityFifoWakeAndAddressIsolation(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(5u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	var bank = MockFutexBank.New(0xA000u64, 1, 0xB000u64, 1)
+
+	let tLow = ExpectOk(k.SpawnTask(20u8, 5u32, var irq, var hook))
+	let tMid1 = ExpectOk(k.SpawnTask(10u8, 5u32, var irq, var hook))
+	let tMid2 = ExpectOk(k.SpawnTask(10u8, 5u32, var irq, var hook))
+	let tHigh = ExpectOk(k.SpawnTask(3u8, 5u32, var irq, var hook))
+	let tOther = ExpectOk(k.SpawnTask(4u8, 5u32, var irq, var hook))
+	let tWaker = ExpectOk(k.SpawnTask(25u8, 5u32, var irq, var hook))
+
+	// Block tHigh, tOther(on 0xB000), tMid1, tMid2, tLow on futexes.
+	t.Equal(k.Schedule(var irq, var hook), tHigh)
+	t.Equal(
+		ExpectOk(k.FutexWaitAtomic(0xA000u64, 1, FUTEX_WAIT_FOREVER, 0u64, bank, var irq)),
+		FutexWaitOutcome.Blocked,
+	)
+	t.Equal(k.Schedule(var irq, var hook), tOther)
+	t.Equal(
+		ExpectOk(k.FutexWaitAtomic(0xB000u64, 1, FUTEX_WAIT_FOREVER, 0u64, bank, var irq)),
+		FutexWaitOutcome.Blocked,
+	)
+	t.Equal(k.Schedule(var irq, var hook), tMid1)
+	t.Equal(ExpectOk(k.FutexWait(0xA000u64, 1, 1, FUTEX_WAIT_FOREVER, 0u64, var irq)), FutexWaitOutcome.Blocked)
+	t.Equal(k.Schedule(var irq, var hook), tMid2)
+	t.Equal(ExpectOk(k.FutexWait(0xA000u64, 1, 1, FUTEX_WAIT_FOREVER, 0u64, var irq)), FutexWaitOutcome.Blocked)
+	t.Equal(k.Schedule(var irq, var hook), tLow)
+	t.Equal(ExpectOk(k.FutexWait(0xA000u64, 1, 1, FUTEX_WAIT_FOREVER, 0u64, var irq)), FutexWaitOutcome.Blocked)
+
+	t.Equal(k.FutexWaiterCount(0xA000u64), 4i32)
+	t.Equal(k.FutexWaiterCount(0xB000u64), 1i32)
+	t.Equal(k.FutexTotalWaiters(), 5i32)
+	t.Assert(k.IsTaskBlockedOnFutex(tHigh))
+	t.Assert(k.IsTaskBlockedOnFutex(tOther))
+
+	// Waker runs, updates word, wakes 1 waiter on 0xA000 -> MUST wake tHigh first!
+	t.Equal(k.Schedule(var irq, var hook), tWaker)
+	bank.Set(0xA000u64, 2)
+	t.Equal(ExpectOk(k.FutexWake(0xA000u64, 1i32, var irq)), 1i32)
+	t.Equal(k.TaskStateOf(tHigh), TaskState.Ready)
+	t.Assert(!k.IsTaskBlockedOnFutex(tHigh))
+	t.Assert(!k.TaskTimedOut(tHigh))
+	t.Assert(k.NeedsReschedule())
+
+	// Wake 1 more -> MUST wake tMid1 (FIFO among equal prio 10).
+	t.Equal(ExpectOk(k.FutexWake(0xA000u64, 1i32, var irq)), 1i32)
+	t.Equal(k.TaskStateOf(tMid1), TaskState.Ready)
+	t.Assert(k.IsTaskBlockedOnFutex(tMid2))
+
+	// Wake all remaining on 0xA000 with count <= 0 -> wakes tMid2 and tLow, leaves tOther untouched!
+	t.Equal(ExpectOk(k.FutexWake(0xA000u64, FUTEX_WAKE_ALL, var irq)), 2i32)
+	t.Equal(k.FutexWaiterCount(0xA000u64), 0i32)
+	t.Equal(k.FutexWaiterCount(0xB000u64), 1i32)
+	t.Assert(k.IsTaskBlockedOnFutex(tOther))
+
+	// Negative count also wakes all waiters on 0xB000.
+	t.Equal(ExpectOk(k.FutexWake(0xB000u64, -5i32, var irq)), 1i32)
+	t.Equal(k.FutexTotalWaiters(), 0i32)
+	t.Equal(ExpectOk(k.FutexWake(0xB000u64, 1i32, var irq)), 0i32)
+	t.Equal(irq.nestingDepth, 0u32)
+}
+
+@Test
+fun TestFutexTimeoutWraparoundAndTerminateCleanup(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	let baseTick: U64 = 0xFFFF_FFFF_FFFF_FFF0u64
+
+	let tTimed = ExpectOk(k.SpawnTask(4u8, 0u32, var irq, var hook))
+	let tTerm = ExpectOk(k.SpawnTask(6u8, 0u32, var irq, var hook))
+
+	t.Equal(k.Schedule(var irq, var hook), tTimed)
+	t.Equal(ExpectOk(k.FutexWait(0xCAFEu64, 0, 0, 0x20, baseTick, var irq)), FutexWaitOutcome.Blocked)
+	t.Equal(k.Schedule(var irq, var hook), tTerm)
+	t.Equal(ExpectOk(k.FutexWait(0xCAFEu64, 0, 0, FUTEX_WAIT_FOREVER, baseTick, var irq)), FutexWaitOutcome.Blocked)
+
+	// NextWakeupDelta observes the timed futex waiter across U64 wraparound.
+	match k.NextWakeupDelta(baseTick) {
+		.Some(d) => t.Equal(d, 0x20u64)
+		.None => panic "expected futex wakeup delta"
+	}
+
+	// Terminating a futex waiter removes it from the futex table cleanly.
+	ExpectOk(k.TerminateTask(tTerm, var irq, var hook))
+	t.Equal(k.FutexWaiterCount(0xCAFEu64), 1i32)
+	t.Equal(k.FutexTotalWaiters(), 1i32)
+
+	// Advance past wraparound to baseTick + 0x20 -> tTimed wakes with timedOut == true.
+	k.AdvanceTime(baseTick + 0x20u64, var irq)
+	t.Equal(k.TaskStateOf(tTimed), TaskState.Ready)
+	t.Assert(k.TaskTimedOut(tTimed))
+	t.Assert(!k.IsTaskBlockedOnFutex(tTimed))
+	t.Equal(k.FutexTotalWaiters(), 0i32)
+	t.Equal(ExpectOk(k.FutexWake(0xCAFEu64, FUTEX_WAKE_ALL, var irq)), 0i32)
+	t.Equal(irq.nestingDepth, 0u32)
+}
+
+@Test
+fun TestPriorityInheritanceDeepChainTimeoutAndDeadlockStress(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(5u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+
+	// 4-level transitive priority inheritance chain: t3(28) -> t2(20) -> t1(12) -> t0(2).
+	let m0 = ExpectOk(k.CreateMutex())
+	let m1 = ExpectOk(k.CreateMutex())
+	let m2 = ExpectOk(k.CreateMutex())
+
+	let t3 = ExpectOk(k.SpawnTask(28u8, 5u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), t3)
+	t.Equal(ExpectOk(k.MutexLock(m2, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Acquired)
+
+	let t2 = ExpectOk(k.SpawnTask(20u8, 5u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), t2)
+	t.Equal(ExpectOk(k.MutexLock(m1, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(ExpectOk(k.MutexLock(m2, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Blocked)
+	t.Equal(k.TaskEffectivePriority(t3), 20u8)
+
+	let t1 = ExpectOk(k.SpawnTask(12u8, 5u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), t1)
+	t.Equal(ExpectOk(k.MutexLock(m0, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Acquired)
+	t.Equal(ExpectOk(k.MutexLock(m1, WAIT_FOREVER, 0u64, var irq)), WaitOutcome.Blocked)
+	t.Equal(k.TaskEffectivePriority(t2), 12u8)
+	t.Equal(k.TaskEffectivePriority(t3), 12u8)
+
+	// High-priority task t0 blocks on m0 with timeout=50 -> boosts entire chain to prio 2.
+	let t0 = ExpectOk(k.SpawnTask(2u8, 5u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), t0)
+	t.Equal(ExpectOk(k.MutexLock(m0, 50u64, 100u64, var irq)), WaitOutcome.Blocked)
+	t.Equal(k.TaskEffectivePriority(t1), 2u8)
+	t.Equal(k.TaskEffectivePriority(t2), 2u8)
+	t.Equal(k.TaskEffectivePriority(t3), 2u8)
+
+	// Circular deadlock: t3 (owning m2, boosted to 2) runs and tries to lock m0 (owned by t1 -> waits m1 -> waits m2).
+	t.Equal(k.Schedule(var irq, var hook), t3)
+	match k.MutexLock(m0, WAIT_FOREVER, 100u64, var irq) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.Deadlock)
+		.Ok(_) => panic "expected circular deadlock error"
+	}
+
+	// If t0 times out on m0, t1 recomputes down to its base 12!
+	k.AdvanceTime(150u64, var irq)
+	t.Assert(k.TaskTimedOut(t0))
+	t.Equal(k.TaskStateOf(t0), TaskState.Ready)
+	t.Equal(k.TaskEffectivePriority(t1), 12u8)
+
+	// Terminate t0 so t3 finishes unwinding the chain cleanly.
+	ExpectOk(k.TerminateTask(t0, var irq, var hook))
+	ExpectOk(k.MutexUnlock(m2, var irq))
+	t.Equal(k.TaskEffectivePriority(t3), 28u8)
+	t.Equal(k.MutexOwner(m2), t2)
+
+	t.Equal(k.Schedule(var irq, var hook), t2)
+	ExpectOk(k.MutexUnlock(m1, var irq))
+	t.Equal(k.TaskEffectivePriority(t2), 20u8)
+	t.Equal(k.MutexOwner(m1), t1)
+
+	// Terminate t1 while it still owns m0 and m1 -> both mutexes cleanly released!
+	ExpectOk(k.TerminateTask(t1, var irq, var hook))
+	t.Equal(k.MutexOwner(m0), INVALID_ID)
+	t.Equal(k.MutexOwner(m1), INVALID_ID)
+	t.Equal(irq.nestingDepth, 0u32)
+}
+
+@Test
+fun TestPreemptionRoundRobinAndSlotRecyclingStress(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(4u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	var now: U64 = 0u64
+
+	// Spawn 8 equal-priority workers (prio 10) and 2 high-priority preemptors (prio 1).
+	var workers: Array[I32, 8] = Array.Zero()
+	var i: I64 = 0
+	for i < 8 {
+		workers[i] = ExpectOk(k.SpawnTask(10u8, 4u32, var irq, var hook))
+		i += 1
+	}
+	let hiA = ExpectOk(k.SpawnTask(1u8, 4u32, var irq, var hook))
+	let hiB = ExpectOk(k.SpawnTask(1u8, 4u32, var irq, var hook))
+
+	// Put both high-priority tasks on staggered periodic sleeps while workers time-slice.
+	t.Equal(k.Schedule(var irq, var hook), hiA)
+	ExpectOk(k.SleepTicks(now, 10u64, var irq))
+	t.Equal(k.Schedule(var irq, var hook), hiB)
+	ExpectOk(k.SleepTicks(now, 20u64, var irq))
+
+	var step: I64 = 0
+	var hiARuns: I64 = 0
+	var hiBRuns: I64 = 0
+	for step < 60 {
+		let cur = k.Schedule(var irq, var hook)
+		t.Assert(cur != INVALID_ID)
+		if cur == hiA {
+			hiARuns += 1
+			ExpectOk(k.SleepTicks(now, 15u64, var irq))
+			step += 1
+			continue
+		}
+		if cur == hiB {
+			hiBRuns += 1
+			ExpectOk(k.SleepTicks(now, 25u64, var irq))
+			step += 1
+			continue
+		}
+		now += 4u64
+		k.AdvanceTime(now, var irq)
+		step += 1
+	}
+	t.Assert(hiARuns >= 5)
+	t.Assert(hiBRuns >= 3)
+
+	// Every worker must have received CPU time via round-robin time-slicing.
+	var totalWorkerTicks: U64 = 0u64
+	i = 0
+	for i < 8 {
+		let rt = k.TaskRunTicks(workers[i])
+		t.Assert(rt > 0u64)
+		totalWorkerTicks += rt
+		i += 1
+	}
+	t.Assert(totalWorkerTicks > 0u64)
+
+	// Recycle task slots repeatedly across 4 full waves (128 spawns total > MAX_TASKS=32).
+	ExpectOk(k.TerminateTask(hiA, var irq, var hook))
+	ExpectOk(k.TerminateTask(hiB, var irq, var hook))
+	i = 0
+	for i < 8 {
+		ExpectOk(k.TerminateTask(workers[i], var irq, var hook))
+		i += 1
+	}
+	t.Equal(k.TaskCount(), 0i32)
+	t.Equal(k.ReadyPriorityMask(), 0u32)
+
+	var wave: I64 = 0
+	for wave < 4 {
+		var ids: Array[I32, 32] = Array.Zero()
+		i = 0
+		for i < MAX_TASKS {
+			ids[i] = ExpectOk(k.SpawnTask((i % PRIORITY_LEVELS) as U8, 2u32, var irq, var hook))
+			i += 1
+		}
+		t.Equal(k.TaskCount(), MAX_TASKS as I32)
+		t.Equal(k.Schedule(var irq, var hook), ids[0])
+		i = 0
+		for i < MAX_TASKS {
+			ExpectOk(k.TerminateTask(ids[i], var irq, var hook))
+			i += 1
+		}
+		t.Equal(k.TaskCount(), 0i32)
+		t.Equal(k.ReadyPriorityMask(), 0u32)
+		wave += 1
+	}
+	t.Equal(irq.nestingDepth, 0u32)
+}
+
+@Test
+fun TestWatchdogMultiChannelStressAndTicklessIdle(t: ^testing.Test) {
+	var k = Kernel.New(KernelConfig.Preemptive(0u32))
+	var irq = MockIrqController.New()
+	var hook = MockContextHook.New()
+	let startTick: U64 = 0xFFFF_FFFF_FFFF_FFC0u64
+	var clk = MockSystemClock.New(startTick, 1000u64)
+
+	let t1 = ExpectOk(k.SpawnTask(5u8, 0u32, var irq, var hook))
+	t.Equal(k.Schedule(var irq, var hook), t1)
+	ExpectOk(k.SleepTicks(clk.NowTicks(), 500u64, var irq))
+	t.Equal(k.Schedule(var irq, var hook), INVALID_ID)
+
+	// Fill all MAX_WATCHDOGS = 16 channels with staggered timeouts 20, 30, ..., 170.
+	var wdts: Array[I32, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < MAX_WATCHDOGS {
+		wdts[i] = ExpectOk(k.WatchdogRegister(t1, (20 + i * 10) as U64, clk.NowTicks()))
+		i += 1
+	}
+	// 17th channel must fail with CapacityFull.
+	match k.WatchdogRegister(t1, 50u64, clk.NowTicks()) {
+		.Err(e) => t.Equal(e.kind, RtosErrorKind.CapacityFull)
+		.Ok(_) => panic "expected watchdog CapacityFull"
+	}
+
+	// IdleStep must wake exactly at earliest watchdog (+20).
+	t.Equal(k.IdleStep(var clk, var hook), 20u64)
+
+	// Advance in 10-tick steps across wraparound; feed even channels, let odd channels starve.
+	var step: I64 = 0
+	for step < 20 {
+		clk.Advance(10u64)
+		let now = clk.NowTicks()
+		// Feed even channels before they expire.
+		i = 0
+		for i < MAX_WATCHDOGS {
+			if i % 2 == 0 {
+				ExpectOk(k.WatchdogFeed(wdts[i], now))
+			}
+			i += 1
+		}
+		k.AdvanceTime(now, var irq)
+		step += 1
+	}
+
+	// After 200 ticks, every odd channel (1,3,5,7,9,11,13,15) must be expired and every even alive!
+	var expectedMask: U32 = 0u32
+	i = 0
+	for i < MAX_WATCHDOGS {
+		if i % 2 == 1 {
+			t.Assert(k.WatchdogIsExpired(wdts[i]))
+			expectedMask = expectedMask | (1u32 << (wdts[i] as U32))
+		} else {
+			t.Assert(!k.WatchdogIsExpired(wdts[i]))
+		}
+		i += 1
+	}
+	t.Equal(k.WatchdogExpiredMask(), expectedMask)
+
+	// Unregister all channels -> mask returns to 0 and slots are reusable.
+	i = 0
+	for i < MAX_WATCHDOGS {
+		ExpectOk(k.WatchdogUnregister(wdts[i]))
+		i += 1
+	}
+	t.Equal(k.WatchdogExpiredMask(), 0u32)
+	let reused = ExpectOk(k.WatchdogRegister(t1, 40u64, clk.NowTicks()))
+	t.Assert(reused >= 0i32)
+	t.Equal(irq.nestingDepth, 0u32)
+}

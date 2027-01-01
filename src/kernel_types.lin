@@ -1,0 +1,207 @@
+//! Core RTOS kernel enums, Task Control Block (TCB), mutex slot, and configuration types.
+@file:NoGC
+
+/// Scheduling policy governing preemption when higher-priority tasks become runnable.
+pub enum ScheduleMode {
+	Preemptive
+	Cooperative
+}
+
+def ScheduleMode: Eq {
+	pub fun Eq(self, other: ScheduleMode) -> Bool {
+		match self {
+			.Preemptive => match other {
+				.Preemptive => true
+				.Cooperative => false
+			}
+			.Cooperative => match other {
+				.Preemptive => false
+				.Cooperative => true
+			}
+		}
+	}
+}
+
+/// Lifecycle and blocking state of a task inside the static task table.
+pub enum TaskState {
+	Unused
+	Ready
+	Running
+	BlockedSleep
+	BlockedMutex
+	BlockedSem
+	BlockedQueueSend
+	BlockedQueueRecv
+	BlockedEvent
+	Suspended
+	Terminated
+}
+
+def TaskState: Eq, ToString {
+	pub fun Eq(self, other: TaskState) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	pub fun Code(self) -> U8 {
+		match self {
+			.Unused => 0u8
+			.Ready => 1u8
+			.Running => 2u8
+			.BlockedSleep => 3u8
+			.BlockedMutex => 4u8
+			.BlockedSem => 5u8
+			.BlockedQueueSend => 6u8
+			.BlockedQueueRecv => 7u8
+			.BlockedEvent => 8u8
+			.Suspended => 9u8
+			.Terminated => 10u8
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Unused => "unused"
+			.Ready => "ready"
+			.Running => "running"
+			.BlockedSleep => "blocked_sleep"
+			.BlockedMutex => "blocked_mutex"
+			.BlockedSem => "blocked_sem"
+			.BlockedQueueSend => "blocked_queue_send"
+			.BlockedQueueRecv => "blocked_queue_recv"
+			.BlockedEvent => "blocked_event"
+			.Suspended => "suspended"
+			.Terminated => "terminated"
+		}
+	}
+}
+
+/// Outcome of a potentially blocking kernel synchronization or IPC operation.
+pub enum WaitOutcome {
+	Acquired
+	Blocked
+}
+
+def WaitOutcome: Eq {
+	pub fun Eq(self, other: WaitOutcome) -> Bool {
+		match self {
+			.Acquired => match other {
+				.Acquired => true
+				.Blocked => false
+			}
+			.Blocked => match other {
+				.Acquired => false
+				.Blocked => true
+			}
+		}
+	}
+}
+
+/// Outcome of a `QueueRecv` call.
+pub enum QueueRecvOutcome {
+	Received(Message)
+	Blocked
+}
+
+/// Outcome of an `EventWait` call.
+pub enum EventWaitOutcome {
+	Matched(U32)
+	Blocked
+}
+
+/// Static Task Control Block (TCB) stored inside `Kernel.tasks`.
+pub struct TaskControlBlock {
+	pub id: I32
+	pub active: Bool
+	pub state: TaskState
+	pub basePriority: U8
+	pub effectivePriority: U8
+	pub timeSliceTicks: U32
+	pub sliceRemaining: U32
+	pub wakeTick: U64
+	pub hasDeadline: Bool
+	pub timedOut: Bool
+	pub waitObjId: I32
+	pub waitBits: U32
+	pub waitAll: Bool
+	pub waitClearOnExit: Bool
+	pub pendingSendMsg: Message
+	pub receivedMsg: Message
+	pub hasReceivedMsg: Bool
+	pub matchedEvents: U32
+	pub ownedMutexHead: I32
+	pub nextReady: I32
+	pub prevReady: I32
+	pub nextWait: I32
+	pub prevWait: I32
+	pub runTicks: U64
+	pub switchesIn: U64
+}
+
+def TaskControlBlock {
+	fun Empty() -> TaskControlBlock {
+		TaskControlBlock{
+			id: INVALID_ID
+			active: false
+			state: .Unused
+			basePriority: PRIORITY_LOWEST
+			effectivePriority: PRIORITY_LOWEST
+			timeSliceTicks: 0u32
+			sliceRemaining: 0u32
+			wakeTick: 0u64
+			hasDeadline: false
+			timedOut: false
+			waitObjId: INVALID_ID
+			waitBits: 0u32
+			waitAll: false
+			waitClearOnExit: false
+			pendingSendMsg: Message.Empty()
+			receivedMsg: Message.Empty()
+			hasReceivedMsg: false
+			matchedEvents: 0u32
+			ownedMutexHead: INVALID_ID
+			nextReady: INVALID_ID
+			prevReady: INVALID_ID
+			nextWait: INVALID_ID
+			prevWait: INVALID_ID
+			runTicks: 0u64
+			switchesIn: 0u64
+		}
+	}
+}
+
+/// Priority-inheritance mutex slot inside `Kernel.mutexes`.
+pub struct MutexSlot {
+	pub active: Bool
+	pub owner: I32
+	pub nextOwned: I32
+	pub waitHead: I32
+	pub inheritCount: U64
+}
+
+def MutexSlot {
+	fun Empty() -> MutexSlot {
+		MutexSlot{
+			active: false
+			owner: INVALID_ID
+			nextOwned: INVALID_ID
+			waitHead: INVALID_ID
+			inheritCount: 0u64
+		}
+	}
+}
+
+/// Configuration for initializing an RTOS `Kernel`.
+pub struct KernelConfig {
+	pub mode: ScheduleMode
+	pub defaultTimeSliceTicks: U32
+}
+
+def KernelConfig {
+	pub fun Preemptive(defaultTimeSliceTicks: U32) -> KernelConfig {
+		KernelConfig{ mode: .Preemptive; defaultTimeSliceTicks: defaultTimeSliceTicks }
+	}
+
+	pub fun Cooperative() -> KernelConfig {
+		KernelConfig{ mode: .Cooperative; defaultTimeSliceTicks: 0u32 }
+	}
+}
