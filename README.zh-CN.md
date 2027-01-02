@@ -27,7 +27,7 @@
 
 ```toml
 [dependencies]
-rtos = { pkg = "lin-community/rtos", version = ">=0.1.1" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.1" }
 ```
 
 ```lin

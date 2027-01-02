@@ -27,7 +27,7 @@ Flat `src/` layout with `@file:NoGC` across all library files:
 
 ```toml
 [dependencies]
-rtos = { pkg = "lin-community/rtos", version = ">=0.1.1" }
+rtos = { pkg = "lin-community/rtos", version = "^0.2.1" }
 ```
 
 ```lin

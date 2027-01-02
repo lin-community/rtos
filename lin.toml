@@ -1,6 +1,6 @@
 [package]
 name = "rtos"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.22.0"
 entry = "src"
 description = "Zero-GC deterministic pure-Lin RTOS kernel core with O(1) priority bitmap scheduler, priority inheritance mutexes, tickless delta timer wheel, bounded IPC primitives, and software watchdog."
